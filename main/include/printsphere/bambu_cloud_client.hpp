@@ -142,6 +142,9 @@ class BambuCloudClient {
     bool has_error = false;
     std::array<char, 96> detail{};
     std::array<char, 96> job_name{};
+    // task_id of the job the printer reports as running (MQTT print.task_id);
+    // used to pick the matching entry from the cloud task list.
+    std::array<char, 24> task_id{};
     std::array<char, 24> resolved_serial{};
     std::array<char, 16> raw_status{};
     std::array<char, 32> raw_stage{};
@@ -355,6 +358,9 @@ class BambuCloudClient {
   std::atomic<bool> fetch_paused_{false};
   std::atomic<bool> live_mqtt_enabled_{true};
   std::atomic<bool> preview_fetch_enabled_{false};
+  // task_id of the last cloud task-list entry matched to the live job; only
+  // touched from the cloud task.
+  std::string last_matched_task_id_;
   std::atomic<bool> reload_requested_{false};
   std::atomic<bool> reconfigure_requested_{false};
   std::atomic<bool> mqtt_stop_requested_{false};

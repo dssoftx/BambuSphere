@@ -592,8 +592,11 @@ void Application::run() {
     apply_print_command_override(&snapshot);
 
     if (ui_.consume_chamber_light_toggle_request()) {
-      const bool requested_on =
-          !snapshot.chamber_light_state_known || !snapshot.chamber_light_on;
+      // Without a reported state (cloud-only on the X2D) toggle from the last
+      // command instead of always asking for "on", which never turned it off.
+      const bool requested_on = snapshot.chamber_light_state_known
+                                    ? !snapshot.chamber_light_on
+                                    : !last_chamber_light_command_on_;
       bool command_sent = false;
       const ChamberLightCommandPlan light_plan =
           chamber_light_command_plan(source_mode_, hybrid_prefers_cloud,
@@ -619,6 +622,7 @@ void Application::run() {
       } else {
         chamber_light_override_active_ = true;
         chamber_light_override_on_ = requested_on;
+        last_chamber_light_command_on_ = requested_on;
         chamber_light_override_until_ms_ = now_ms + kChamberLightOverrideMs;
         snapshot = build_merged_snapshot(local_snapshot, cloud_snapshot);
         apply_chamber_light_override(&snapshot);

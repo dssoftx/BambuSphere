@@ -577,6 +577,7 @@ void clear_live_telemetry(BambuCloudClient::CloudLiveRuntimeState& live) {
   live.chamber_light_pending = false;
   live.chamber_light_pending_since_ms = 0;
   copy_text(&live.job_name, "");
+  copy_text(&live.task_id, "");
   copy_text(&live.raw_status, "");
   copy_text(&live.raw_stage, "");
   copy_text(&live.stage, "");
@@ -727,6 +728,23 @@ std::string trim_job_name_cloud(const std::string& name) {
     }
   }
   return trimmed;
+}
+
+// An id that the cloud sends as a number in one payload and a string in another.
+std::string json_id_text(const cJSON* object, const char* key) {
+  if (object == nullptr) {
+    return {};
+  }
+  const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+  if (cJSON_IsString(item) && item->valuestring != nullptr) {
+    return item->valuestring;
+  }
+  if (cJSON_IsNumber(item)) {
+    char buffer[24] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.0f", item->valuedouble);
+    return buffer;
+  }
+  return {};
 }
 
 std::string json_string_local(const cJSON* object, const char* key,
@@ -1207,10 +1225,13 @@ std::string build_ledctrl_payload(const char* node, bool on) {
     return {};
   }
 
-  char payload[192];
+  // The full message Bambu Studio sends: newer firmware (X2D) answers
+  // "json wrong format" when the timing fields are missing.
+  char payload[256];
   std::snprintf(payload, sizeof(payload),
                 "{\"system\":{\"sequence_id\":\"%u\",\"command\":\"ledctrl\","
-                "\"led_node\":\"%s\",\"led_mode\":\"%s\"}}",
+                "\"led_node\":\"%s\",\"led_mode\":\"%s\",\"led_on_time\":500,"
+                "\"led_off_time\":500,\"loop_times\":0,\"interval_time\":0}}",
                 static_cast<unsigned int>(esp_random()), node, on ? "on" : "off");
   return payload;
 }
@@ -1352,7 +1373,9 @@ bool read_progress_percent_candidate_cloud(const cJSON* item, const char* const*
       if (candidate < 0.0f) {
         continue;
       }
-      *value = candidate <= 1.0f ? candidate * 100.0f : candidate;
+      // Bambu reports these as whole percent (mc_percent = 1 at 1 %); only a value
+      // strictly below 1 can be a 0..1 fraction. "<= 1" turned 1 % into 100 %.
+      *value = candidate < 1.0f ? candidate * 100.0f : candidate;
       return true;
     }
   }
@@ -1638,21 +1661,40 @@ int extract_extruder_snow_tray_now(const cJSON* source) {
   const cJSON* info_array = cJSON_GetObjectItemCaseSensitive(extruder, "info");
   if (!cJSON_IsArray(info_array)) return -1;
 
+  // Dual-nozzle printers (H2D, X2D) report one entry per extruder; the slot
+  // feeding the job is the active extruder's, not always id 0's. extruder.state:
+  // bits 0-3 = extruder count, bits 4-7 = active extruder.
+  if (cJSON_GetObjectItemCaseSensitive(extruder, "state") == nullptr &&
+      cJSON_GetArraySize(info_array) > 1) {
+    return -1;  // Partial update: no way to tell which extruder is active.
+  }
+  const int extruder_state = json_int_local(extruder, "state", 0);
+  const int active_extruder =
+      (extruder_state & 0xF) > 1 ? ((extruder_state >> 4) & 0xF) : 0;
+
   const cJSON* item = nullptr;
   cJSON_ArrayForEach(item, info_array) {
     const int id = json_int_local(item, "id", -1);
-    if (id != 0) continue;
+    if (id != active_extruder) continue;
     const cJSON* snow_item = cJSON_GetObjectItemCaseSensitive(item, "snow");
     if (snow_item == nullptr || !cJSON_IsNumber(snow_item)) return -1;
 
     const int snow = snow_item->valueint;
     const int ams_id = (snow >> 8) & 0xFF;
     const int slot_id = snow & 0xFF;
-    ESP_LOGD(kTag, "[DIAG] cloud extruder snow: raw=%d ams_id=%d slot_id=%d", snow, ams_id, slot_id);
+    static int last_logged_snow = -2;
+    if (snow != last_logged_snow) {
+      last_logged_snow = snow;
+      ESP_LOGD(kTag, "%s extruder %d snow: raw=0x%04X ams_id=%d slot_id=%d", "cloud",
+               active_extruder, snow, ams_id, slot_id);
+    }
 
-    if (ams_id == 255) return 254;
-    if (ams_id >= 128) return ams_id;
-    return ams_id * 4 + slot_id;
+    // Slot 255 means nothing is loaded on that extruder (0xFFFF, and 0xFEFF on
+    // the X2D after a print): keep ams.tray_now rather than read it as a tray.
+    if (slot_id == 255) return -1;
+    if (ams_id >= 254) return 254;        // External spool (255 main, 254 deputy).
+    if (ams_id >= 128) return ams_id;     // AMS HT (single-tray).
+    return ams_id * 4 + slot_id;          // Standard AMS.
   }
   return -1;
 }
@@ -1781,7 +1823,8 @@ int extract_cloud_print_error_code(const cJSON* item, int fallback) {
                                                                                    json_int_local(source, "errorCode",
                                                                                                   fallback))))));
     if (value != fallback) {
-      return value;
+      // A pause planned in the slicer (0300-8013) is not a failure.
+      return value == kPrintErrorPlannedPause ? 0 : value;
     }
   }
 
@@ -3050,6 +3093,10 @@ void BambuCloudClient::handle_report_payload(const char* payload, size_t length)
     if (!subtask_name.empty()) {
       copy_text(&runtime.job_name, subtask_name);
     }
+    const std::string live_task_id = json_id_text(print, "task_id");
+    if (!live_task_id.empty() && live_task_id != "0") {
+      copy_text(&runtime.task_id, live_task_id);
+    }
 
     const bool active_lifecycle =
         lifecycle == PrintLifecycleState::kPreparing || lifecycle == PrintLifecycleState::kPrinting;
@@ -3515,6 +3562,9 @@ void BambuCloudClient::task_loop() {
   TickType_t last_binding_fetch_tick = 0;
   uint32_t cloud_initial_sync_failures = 0;
   TickType_t cloud_mqtt_restart_not_before_tick = 0;
+  std::string task_meta_task_id;
+  uint32_t task_meta_attempts = 0;
+  TickType_t task_meta_retry_tick = 0;
   while (true) {
     if (live_runtime_dirty_.exchange(false)) {
       publish_combined_snapshot();
@@ -3829,6 +3879,35 @@ void BambuCloudClient::task_loop() {
     }
     last_preview_fetch_enabled = preview_fetch_enabled;
     last_preview_active_print = active_print;
+
+    // One task-list fetch per new job, so its name and filament weight show
+    // up without opening the preview page (which is otherwise the only thing
+    // that fetches in Hybrid mode). Retries while the cloud has not listed the
+    // job yet, then gives up for that job.
+    {
+      const std::string live_task_id = text_string(live_runtime_copy().task_id);
+      if (live_task_id != task_meta_task_id) {
+        task_meta_task_id = live_task_id;
+        task_meta_attempts = 0;
+        task_meta_retry_tick = 0;
+      }
+      constexpr uint32_t kTaskMetaMaxAttempts = 20;  // ~10 minutes at the retry backoff
+      const bool task_meta_due =
+          !live_task_id.empty() && live_task_id != last_matched_task_id_ &&
+          task_meta_attempts < kTaskMetaMaxAttempts && network_ready_.load() &&
+          !access_token_.empty() && !waiting_for_live_payload &&
+          (task_meta_retry_tick == 0 || now_tick >= task_meta_retry_tick);
+      if (task_meta_due) {
+        ++task_meta_attempts;
+        fetch_latest_preview(preview_fetch_enabled);
+        if (live_task_id == last_matched_task_id_) {
+          ESP_LOGI(kTag, "Job details for task %s fetched (attempt %u)", live_task_id.c_str(),
+                   static_cast<unsigned>(task_meta_attempts));
+        } else {
+          task_meta_retry_tick = now_tick + kCloudPreviewRetryBackoff;
+        }
+      }
+    }
 
     if (!bindings_ok && !preview_ok) {
       ulTaskNotifyTake(pdTRUE, status_poll_interval);
@@ -4416,6 +4495,8 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
   std::string selected_title;
   const std::string expected_serial = !resolved_serial_.empty() ? resolved_serial_ : requested_serial_;
   const cJSON* selected_item = nullptr;
+  const std::string live_task_id = text_string(live_runtime_copy().task_id);
+  const cJSON* task_id_match = nullptr;
   int best_priority = -1;
   int64_t best_timestamp = -1;
 
@@ -4475,6 +4556,10 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
 
       const int candidate_score =
           candidate_priority + has_metrics_bonus + has_cover_bonus + has_title_bonus;
+      if (!live_task_id.empty() && task_id_match == nullptr &&
+          json_id_text(item, "id") == live_task_id) {
+        task_id_match = item;
+      }
       if (selected_item == nullptr || candidate_score > best_priority ||
           (candidate_score == best_priority && candidate_timestamp > best_timestamp)) {
         selected_item = item;
@@ -4485,6 +4570,22 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
 
     if (selected_item == nullptr && count > 0) {
       selected_item = cJSON_GetArrayItem(hits, 0);
+    }
+  }
+
+  // The printer says which job is running. When it does, only that job's
+  // entry may supply the title, cover and filament estimate: the scored pick
+  // above can land on an older job (an earlier print's name and weight shown
+  // over a new one). No matching entry yet (a job only just started) means
+  // no task metadata rather than the wrong one.
+  if (!live_task_id.empty()) {
+    if (task_id_match != selected_item) {
+      ESP_LOGI(kTag, "Cloud task list: live task %s %s", live_task_id.c_str(),
+               task_id_match != nullptr ? "matched by id" : "not listed yet, ignoring older tasks");
+    }
+    selected_item = task_id_match;
+    if (task_id_match != nullptr) {
+      last_matched_task_id_ = live_task_id;
     }
   }
 
@@ -5395,7 +5496,7 @@ float BambuCloudClient::extract_progress(const cJSON* item) {
       if (value < 0.0f) {
         continue;
       }
-      if (value <= 1.0f) {
+      if (value < 1.0f) {  // a 0..1 fraction; 1 itself is 1 %, not 100 %
         return value * 100.0f;
       }
       return value;
@@ -5408,7 +5509,7 @@ float BambuCloudClient::extract_progress(const cJSON* item) {
                                       "task_progress", "taskProgress",
                                       "print_progress", "printProgress"},
                                      &value)) {
-    return value <= 1.0f ? value * 100.0f : value;
+    return value < 1.0f ? value * 100.0f : value;
   }
 
   return 0.0f;
