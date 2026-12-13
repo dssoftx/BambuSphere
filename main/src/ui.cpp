@@ -3840,6 +3840,7 @@ void Ui::apply_brightness_fill_locked() {
 void Ui::note_activity(bool wake_display_now) {
   last_activity_tick_ms_.store(lv_tick_get());
   if (wake_display_now) {
+    manual_screen_off_.store(false);
     wake_display();
   }
 }
@@ -3859,6 +3860,49 @@ void Ui::wake_display() {
 
 void Ui::request_wake_display() {
   note_activity(true);
+}
+
+void Ui::handle_hardware_button(HardwareButtonEvent event) {
+  if (!initialized_ || event == HardwareButtonEvent::kNone) {
+    return;
+  }
+  if (event == HardwareButtonEvent::kLightToggle) {
+    // PrintSphere's chamber-light toggle (its on-screen trigger, the logo
+    // badge, is gone from this layout); the main loop sends the command.
+    note_activity(true);
+    chamber_light_toggle_requested_.store(true);
+    return;
+  }
+  if (event == HardwareButtonEvent::kScreenToggle) {
+    if (screen_power_mode_ == ScreenPowerMode::kAwake && !manual_screen_off_.load()) {
+      // update_power_save does the actual switch-off, with its TE-safe pause.
+      manual_screen_off_.store(true);
+    } else {
+      note_activity(true);
+    }
+    return;
+  }
+  if (screen_power_mode_ != ScreenPowerMode::kAwake || manual_screen_off_.load()) {
+    note_activity(true);
+    return;
+  }
+  note_activity(false);
+  LvglLockGuard lock(500, "hw_button");
+  if (!lock.locked()) {
+    return;
+  }
+  if (event == HardwareButtonEvent::kMainPage) {
+    set_active_page(kPageIdxMain);
+    return;
+  }
+  int page = active_page_;
+  for (int step = 0; step <= kPageIdxLast; ++step) {
+    page = page >= kPageIdxLast ? 0 : page + 1;
+    if (page_enabled(page)) {
+      break;
+    }
+  }
+  set_active_page(page);
 }
 
 void Ui::set_battery_display_policy(const BatteryDisplayPolicy& policy) {
@@ -3909,7 +3953,9 @@ void Ui::update_power_save(bool on_battery, bool keep_awake, bool print_active) 
       : battery_display_policy_.off_timeout_idle_s) * 1000U;
 
   ScreenPowerMode target_mode = ScreenPowerMode::kAwake;
-  if (!keep_awake && (on_battery || battery_display_policy_.usb_power_save_enabled)) {
+  if (manual_screen_off_.load()) {
+    target_mode = ScreenPowerMode::kOff;
+  } else if (!keep_awake && (on_battery || battery_display_policy_.usb_power_save_enabled)) {
     if (battery_display_policy_.screen_off_enabled && idle_ms >= off_timeout) {
       target_mode = ScreenPowerMode::kOff;
     } else if (battery_display_policy_.dim_enabled && idle_ms >= dim_timeout) {

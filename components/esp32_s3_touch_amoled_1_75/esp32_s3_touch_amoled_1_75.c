@@ -35,6 +35,12 @@ static const char *TAG = "ESP32-S3-Touch-AMOLED-1.75";
 
 #define BSP_LCD_DMA_STAGING_ROWS (4)
 static i2c_master_bus_handle_t i2c_handle = NULL; // I2C Handle
+static bool board_is_175c = false;                 // set in bsp_i2c_init()
+
+bool bsp_board_is_175c(void)
+{
+    return board_is_175c;
+}
 static bool i2c_initialized = false;
 static esp_io_expander_handle_t io_expander = NULL; // IO expander tca9554 handle
 static lv_indev_t *disp_indev = NULL;
@@ -428,6 +434,11 @@ esp_err_t bsp_i2c_init(void)
     BSP_ERROR_CHECK_RETURN_ERR(i2c_new_master_bus(&i2c_bus_conf, &i2c_handle));
 
     i2c_initialized = true;
+
+    // The plain 1.75 has a TCA9554 IO expander on the bus; the cased 1.75C
+    // does not. Used only for defaults (the C's speaker sits in the case).
+    board_is_175c = i2c_master_probe(i2c_handle, BSP_IO_EXPANDER_I2C_ADDRESS, 50) != ESP_OK;
+    ESP_LOGI(TAG, "Board: %s", board_is_175c ? "1.75C (no TCA9554)" : "1.75 (TCA9554 found)");
 
     return ESP_OK;
 }

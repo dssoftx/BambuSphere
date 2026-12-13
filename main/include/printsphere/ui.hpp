@@ -1,5 +1,6 @@
 #pragma once
 
+#include "printsphere/hardware_buttons.hpp"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -91,6 +92,10 @@ class Ui {
   void update_printer_cards(const std::vector<PrinterCardInfo>& cards);
   int consume_printer_switch_request();
   void request_wake_display();
+  // A side-button action (main loop): next page, main page, screen off / on,
+  // or chamber light.
+  // A press on a dark screen only wakes it.
+  void handle_hardware_button(HardwareButtonEvent event);
   // Applied the next time initialize() runs (i.e. must be called before it).
   // Lets Application seed the display with a brightness value persisted in
   // NVS instead of always booting to a fixed default.
@@ -326,6 +331,9 @@ class Ui {
   uint32_t last_rendered_ams_signature_ = UINT32_MAX;
   std::atomic<uint32_t> last_activity_tick_ms_{0};
   ScreenPowerMode screen_power_mode_ = ScreenPowerMode::kAwake;
+  // Set by the PWR button; update_power_save keeps the screen off until a
+  // touch, a button or a print-state change wakes it.
+  std::atomic<bool> manual_screen_off_{false};
   std::string last_ui_status_;
   bool last_print_active_ = false;
   std::string last_diag_status_;

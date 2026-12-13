@@ -69,6 +69,9 @@
 extern "C" {
 #endif
 
+/// True on the cased 1.75C (no TCA9554 answered at start-up). Valid after bsp_i2c_init().
+bool bsp_board_is_175c(void);
+
 /**************************************************************************************************
  *
  * I2C interface
