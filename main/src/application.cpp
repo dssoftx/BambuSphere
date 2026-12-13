@@ -1,4 +1,5 @@
 #include "printsphere/application.hpp"
+#include "printsphere/hardware_buttons.hpp"
 
 #include <cstring>
 #include <vector>
@@ -7,6 +8,8 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "printsphere/debug_log_buffer.hpp"
 #include "esp_pm.h"
 #include "esp_littlefs.h"
 #include "esp_timer.h"
@@ -199,7 +202,8 @@ PrintLifecycleState lifecycle_after_print_command(PrintCommand cmd) {
 void wait_for_next_iteration(Ui& ui, TickType_t delay) {
   TickType_t remaining = delay;
   while (remaining > 0) {
-    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request()) {
+    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request() ||
+        hardware_buttons().has_pending()) {
       break;
     }
     const bool touch_wake_poll_active = ui.screen_power_mode() == ScreenPowerMode::kOff;
@@ -212,7 +216,8 @@ void wait_for_next_iteration(Ui& ui, TickType_t delay) {
     vTaskDelay(slice);
     remaining -= slice;
 
-    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request()) {
+    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request() ||
+        hardware_buttons().has_pending()) {
       break;
     }
     if (touch_wake_poll_active && gpio_get_level(BSP_LCD_TOUCH_INT) == 0) {
@@ -246,6 +251,9 @@ void Application::run() {
   ESP_LOGI(kTag, "Bootstrapping native PrintSphere project");
 
   ESP_ERROR_CHECK(config_store_.initialize());
+  if (config_store_.load_debug_log_enabled()) {
+    debug_log_init();  // Web Config setting; off by default
+  }
   // Apply persisted timezone before any localtime_r() consumer (UI ETA,
   // logs, etc.). SNTP itself is started later when an IP is acquired.
   time_sync::set_timezone_iana(config_store_.load_timezone_iana());
@@ -266,6 +274,8 @@ void Application::run() {
     ESP_LOGW(kTag, "USB Wi-Fi setup unavailable; use the fallback setup access point");
   }
   ESP_ERROR_CHECK(pmu_manager_.initialize());
+  hardware_buttons().set_swapped(config_store_.load_buttons_swapped());
+  hardware_buttons().start(&pmu_manager_);
   if (dev_diagnostics_.initialize() != ESP_OK) {
     ESP_LOGW(kTag, "Dev diagnostics unavailable (temperature sensor init failed)");
   }
@@ -277,11 +287,28 @@ void Application::run() {
   ui_.set_battery_display_policy(config_store_.load_battery_display_policy());
   ui_.set_clock_format_24h(config_store_.load_clock_format_24h());
   ui_.set_show_layer_lines(config_store_.load_show_layer_lines_enabled());
+  ui_.set_auto_page_enabled(config_store_.load_auto_page_enabled());
+  ui_.set_done_time_enabled(config_store_.load_done_time_enabled());
+  ui_.set_clock_date_enabled(config_store_.load_clock_date_enabled());
+  ui_.set_pause_info_enabled(config_store_.load_pause_info_enabled());
+  ui_.set_error_alert_enabled(config_store_.load_error_alert_enabled());
+  {
+    const std::string ext_side = config_store_.load_ext_spool_side();
+    ui_.set_ext_spool_prefs(ext_side == "left" ? 1 : ext_side == "right" ? 2 : 0,
+                            config_store_.load_ext_spool_show_loaded());
+  }
   ui_.set_default_screen(config_store_.load_default_screen());
   ui_.set_initial_brightness_percent(config_store_.load_display_brightness_percent());
   filament_wake_enabled_ = config_store_.load_filament_wake_enabled();
   filament_anim_enabled_ = config_store_.load_filament_anim_enabled();
   audio_notifier_.set_enabled(config_store_.load_audio_enabled());
+#if defined(PRINTSPHERE_HW_VARIANT_AMOLED_1_75)
+  // The cased 1.75C's speaker sits inside the case: start it at full volume
+  // until a volume is chosen in Web Config.
+  if (!config_store_.has_audio_volume() && bsp_board_is_175c()) {
+    config_store_.save_audio_volume_percent(100);
+  }
+#endif
   audio_notifier_.set_volume_percent(config_store_.load_audio_volume_percent());
 
   // Mount the LittleFS partition that holds custom sound files.
@@ -401,6 +428,19 @@ void Application::run() {
     }
     const PortalAccessSnapshot portal_access = setup_portal_.access_snapshot();
     const bool wifi_connected = wifi_manager_.is_station_connected();
+    // A new firmware from an OTA update must prove itself: once it has run a
+    // minute with Wi-Fi up (a stuck screen restarts it within 45 s), keep it.
+    // Restarting before that makes the bootloader go back to the previous one.
+    if (!ota_marked_valid_ && wifi_connected && now_ms >= 60000ULL) {
+      ota_marked_valid_ = true;
+      esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+      const esp_partition_t* running = esp_ota_get_running_partition();
+      if (running != nullptr && esp_ota_get_state_partition(running, &state) == ESP_OK &&
+          state == ESP_OTA_IMG_PENDING_VERIFY) {
+        esp_ota_mark_app_valid_cancel_rollback();
+        ESP_LOGI(kTag, "Firmware in %s confirmed; no rollback", running->label);
+      }
+    }
     const std::string wifi_ip = wifi_manager_.station_ip();
     const bool page_transition_active = ui_.is_page_transition_active();
     const bool preview_page_active = ui_.is_page2_active();
@@ -592,8 +632,11 @@ void Application::run() {
     apply_print_command_override(&snapshot);
 
     if (ui_.consume_chamber_light_toggle_request()) {
-      const bool requested_on =
-          !snapshot.chamber_light_state_known || !snapshot.chamber_light_on;
+      // Without a reported state (cloud-only on the X2D) toggle from the last
+      // command instead of always asking for "on", which never turned it off.
+      const bool requested_on = snapshot.chamber_light_state_known
+                                    ? !snapshot.chamber_light_on
+                                    : !last_chamber_light_command_on_;
       bool command_sent = false;
       const ChamberLightCommandPlan light_plan =
           chamber_light_command_plan(source_mode_, hybrid_prefers_cloud,
@@ -619,6 +662,7 @@ void Application::run() {
       } else {
         chamber_light_override_active_ = true;
         chamber_light_override_on_ = requested_on;
+        last_chamber_light_command_on_ = requested_on;
         chamber_light_override_until_ms_ = now_ms + kChamberLightOverrideMs;
         snapshot = build_merged_snapshot(local_snapshot, cloud_snapshot);
         apply_chamber_light_override(&snapshot);
@@ -747,6 +791,10 @@ void Application::run() {
     if (filament_wake_enabled_ && is_filament && is_external_spool) {
       // External-spool filament change needs the user at the printer: wake once.
       ui_.request_wake_display();
+    }
+    for (HardwareButtonEvent button = hardware_buttons().consume();
+         button != HardwareButtonEvent::kNone; button = hardware_buttons().consume()) {
+      ui_.handle_hardware_button(button);
     }
     ui_.update_power_save(on_battery, keep_screen_awake, snapshot.print_active);
 

@@ -494,6 +494,12 @@ void apply_cloud_metrics_bundle(PrinterSnapshot& target, const BambuCloudSnapsho
   if (cloud_snapshot.estimated_filament_weight_g > 0.0f) {
     target.estimated_filament_weight_g = cloud_snapshot.estimated_filament_weight_g;
   }
+  if (cloud_snapshot.job_end_epoch > 0) {
+    target.job_end_epoch = cloud_snapshot.job_end_epoch;
+  }
+  if (!cloud_snapshot.pause_layers.empty()) {
+    target.pause_layers = cloud_snapshot.pause_layers;
+  }
   if (cloud_snapshot.estimated_filament_length_mm > 0.0f) {
     target.estimated_filament_length_mm = cloud_snapshot.estimated_filament_length_mm;
   }
@@ -986,6 +992,12 @@ PrinterSnapshot merge_status_sources(const PrinterSnapshot& local_snapshot, bool
   // best-effort fallback whenever the cloud carries a value and the
   // local pipeline did not populate one.
   if (cloud_enabled) {
+    if (snapshot.job_end_epoch <= 0 && cloud_snapshot.job_end_epoch > 0) {
+      snapshot.job_end_epoch = cloud_snapshot.job_end_epoch;
+    }
+    if (snapshot.pause_layers.empty() && !cloud_snapshot.pause_layers.empty()) {
+      snapshot.pause_layers = cloud_snapshot.pause_layers;
+    }
     if (snapshot.estimated_filament_weight_g <= 0.0f &&
         cloud_snapshot.estimated_filament_weight_g > 0.0f) {
       snapshot.estimated_filament_weight_g = cloud_snapshot.estimated_filament_weight_g;

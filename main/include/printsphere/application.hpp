@@ -40,6 +40,7 @@ class Application {
   SourceMode source_mode_ = SourceMode::kHybrid;
   SourceMode last_source_mode_ = SourceMode::kHybrid;
   bool last_wifi_connected_ = false;
+  bool ota_marked_valid_ = false;
   bool hybrid_local_gate_open_ = false;
   // Throttles the printer-profile NVS scan feeding update_printer_cards()
   // while the printer-select page isn't active (see the run() loop).
@@ -49,6 +50,7 @@ class Application {
   bool filament_anim_enabled_ = true;
   bool chamber_light_override_active_ = false;
   bool chamber_light_override_on_ = false;
+  bool last_chamber_light_command_on_ = false;
   uint64_t chamber_light_override_until_ms_ = 0;
   // Optimistic UI override for the most recently issued pause/resume/stop
   // command. Active until the printer reports the corresponding lifecycle

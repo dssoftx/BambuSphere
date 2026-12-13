@@ -1,4 +1,5 @@
 #include "printsphere/ui.hpp"
+#include "printsphere/build_info.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -61,19 +62,21 @@ constexpr int kMainProgressY = -155;
 // arc at kProgressLabelDefaultY once those pages got their own content.
 constexpr int kRaisedProgressLabelY = -160;
 // Self-settings page (kPageIdxSelfSettings) brightness control layout.
-constexpr int kBrightnessBarWidth = 64;
-constexpr int kBrightnessBarHeight = 220;
-constexpr int kBrightnessBarY = -20;
-constexpr int kBrightnessLabelY = 130;
+// Horizontal bar: "-" left, "+" right, the percentage inside it.
+constexpr int kBrightnessBarWidth = 250;
+constexpr int kBrightnessBarHeight = 60;
+constexpr int kBrightnessBarY = -10;
+constexpr int kBrightnessGlyphX = kBrightnessBarWidth / 2 + 36;
+constexpr int kBrightnessTouchSlopPx = 24;  // touch margin around the bar and glyphs
 // Device IP line, below the brightness percentage on the self-settings page.
 constexpr int kSettingsIpLabelY = 172;
-// Battery overlay (icon + %), shown on the main page. The icon stays at its
-// original spot; the percentage sits further right so it clears the enlarged
-// main-page progress-% label (kMainProgressY / kMainProgressScale), whose
-// "100%" glyphs extend to roughly x=+62 at this height.
+// Battery overlay (icon + %), shown on the main page. Both sit right of the
+// enlarged main-page progress-% label (kMainProgressY / kMainProgressScale),
+// whose "100%" glyphs extend to roughly x=+62 at this height.
 constexpr int kBatteryRowY = -140;
-constexpr int kBatteryIconX = -20;
-constexpr int kBatteryPctX = 100;
+// At x = -20 the icon covered the progress digits on the main page.
+constexpr int kBatteryIconX = 80;
+constexpr int kBatteryPctX = 122;
 // AMS as default screen: AMS pages only exist once the printer reports its
 // AMS units, so give the first snapshot this long to arrive after boot.
 constexpr uint64_t kDefaultScreenAmsWaitMs = 30000ULL;
@@ -166,7 +169,19 @@ class LvglLockGuard {
                (unsigned long)wait_ms, (unsigned long)timeout_ms, caller_,
                (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                (unsigned long)heap_caps_get_free_size(MALLOC_CAP_DMA));
+      if (lock_fail_count_ == 0) {
+        first_fail_ts_ = before;
+      }
       lock_fail_count_++;
+      // The drawing task has held the lock for this long only when it is
+      // blocked for good (a lost display/touch transfer); the screen and
+      // buttons are dead until a restart, so restart now. abort() rather than
+      // esp_restart() so a core dump (when enabled) shows where it hung.
+      if (esp_log_timestamp() - first_fail_ts_ > kStuckRestartMs) {
+        ESP_LOGE(kTag, "LVGL stuck for %lus (%lu lock failures), restarting",
+                 (unsigned long)(kStuckRestartMs / 1000), (unsigned long)lock_fail_count_);
+        abort();
+      }
       if (lock_fail_count_ >= 5 && (lock_fail_count_ % 10) == 0) {
         ESP_LOGE(kTag, "LVGL lock failed %lu times consecutively — worker task may be stuck",
                  (unsigned long)lock_fail_count_);
@@ -231,6 +246,8 @@ class LvglLockGuard {
   bool locked() const { return locked_; }
 
   static uint32_t lock_fail_count_;
+  static uint32_t first_fail_ts_;
+  static constexpr uint32_t kStuckRestartMs = 45000;
   static uint32_t total_acquires_;
 
  private:
@@ -264,6 +281,7 @@ class LvglLockGuard {
 };
 
 uint32_t LvglLockGuard::lock_fail_count_ = 0;
+uint32_t LvglLockGuard::first_fail_ts_ = 0;
 uint32_t LvglLockGuard::total_acquires_ = 0;
 thread_local LvglLockGuard* LvglLockGuard::active_ = nullptr;
 
@@ -708,9 +726,12 @@ RingVisual lifecycle_ring_visual(const PrinterSnapshot& snapshot, const ArcColor
   // Lifecycle-based fallback for states where ui_status is a free-form string.
   switch (snapshot.lifecycle) {
     case PrintLifecycleState::kPrinting:
-    case PrintLifecycleState::kPaused:
       visual.main_hex = kRingBaseDark;
       visual.indicator_hex = colors.printing;
+      return visual;
+    case PrintLifecycleState::kPaused:
+      visual.main_hex = kRingBaseDark;
+      visual.indicator_hex = colors.paused;
       return visual;
     case PrintLifecycleState::kFinished:
       visual.main_hex = colors.done;
@@ -788,8 +809,9 @@ uint32_t stable_status_text_hex(const PrinterSnapshot& snapshot, const ArcColorS
   // Lifecycle-based fallback
   switch (snapshot.lifecycle) {
     case PrintLifecycleState::kPrinting:
-    case PrintLifecycleState::kPaused:
       return colors.printing;
+    case PrintLifecycleState::kPaused:
+      return colors.paused;
     case PrintLifecycleState::kPreparing:
       return colors.preheat;
     case PrintLifecycleState::kFinished:
@@ -1045,6 +1067,49 @@ std::string eta_text(const PrinterSnapshot& snapshot, bool use_24h) {
   return format_wall_clock(local, use_24h);
 }
 
+// "Pause at layer 33 in ~1h 20m @ 01:23": the next planned pause still ahead.
+// The time comes from the layer pace measured on this device; layer only
+// until that is known. Empty when no pause is ahead.
+std::string pause_text(const PrinterSnapshot& snapshot, bool use_24h, double seconds_per_layer) {
+  if (snapshot.pause_layers.empty() || snapshot.lifecycle != PrintLifecycleState::kPrinting) {
+    return {};
+  }
+  uint16_t next = 0;
+  for (const uint16_t layer : snapshot.pause_layers) {
+    if (layer > snapshot.current_layer) {
+      next = layer;
+      break;
+    }
+  }
+  if (next == 0) {
+    return {};
+  }
+  char buffer[48] = {};
+  std::snprintf(buffer, sizeof(buffer), "Pause at layer %u", static_cast<unsigned>(next));
+  std::string text = buffer;
+  const std::time_t now = std::time(nullptr);
+  // Time from the pace the printer is keeping now (layers differ a lot in
+  // size, so the slicer's total spread over all layers is badly off).
+  if (seconds_per_layer > 0.0 && now >= 1700000000) {
+    const long secs = static_cast<long>(seconds_per_layer *
+                                        static_cast<double>(next - snapshot.current_layer));
+    const std::time_t at = now + static_cast<std::time_t>(secs);
+    std::tm local{};
+    if (localtime_r(&at, &local) != nullptr) {
+      // Both: the clock time it should come, and how long until then.
+      const long mins = (secs + 59) / 60;
+      char in[24] = {};
+      if (mins >= 60) {
+        std::snprintf(in, sizeof(in), " in ~%ldh %ldm", mins / 60, mins % 60);
+      } else {
+        std::snprintf(in, sizeof(in), " in ~%ldm", mins);
+      }
+      text += std::string(in) + " @ " + format_wall_clock(local, use_24h);
+    }
+  }
+  return text;
+}
+
 // Self-settings page IP line: the station IP once Wi-Fi is up, otherwise the
 // setup access point address while that AP is active.
 std::string device_ip_text(const PrinterSnapshot& snapshot) {
@@ -1180,6 +1245,11 @@ int Ui::default_screen_page_locked() const {
     default:
       return kPageIdxMain;
   }
+}
+
+void Ui::set_ext_spool_prefs(int side, bool show_loaded) {
+  ext_spool_side_pref_ = side;
+  ext_spool_show_loaded_ = show_loaded;
 }
 
 void Ui::set_show_layer_lines(bool show) {
@@ -1724,6 +1794,63 @@ void Ui::apply_snapshot(const PrinterSnapshot& snapshot) {
   }
 
   apply_snapshot_locked(snapshot, false);
+  auto_page_check_locked(snapshot);
+  error_alert_check_locked(snapshot);
+}
+
+void Ui::error_alert_check_locked(const PrinterSnapshot& snapshot) {
+  const bool error = error_alert_enabled_ &&
+                     (snapshot.has_error || snapshot.lifecycle == PrintLifecycleState::kError);
+  // A pause (planned in the slicer, or by the printer) gets the same
+  // treatment: someone needs to come to the printer either way. The print
+  // view's status ring shows which (Error / Paused colours).
+  const bool paused = error_alert_enabled_ && !error &&
+                      snapshot.lifecycle == PrintLifecycleState::kPaused;
+  const bool alert = error || paused;
+  if (alert && !error_alert_active_) {
+    // New error or pause: wake the screen and put the print view up.
+    note_activity(true);
+    if (active_page_ != kPageIdxMain && !scrolling_) {
+      set_active_page(kPageIdxMain);
+    }
+  }
+  error_alert_active_ = alert;
+}
+
+void Ui::auto_page_check_locked(const PrinterSnapshot& snapshot) {
+  if (!auto_page_enabled_ || scrolling_) {
+    return;
+  }
+  constexpr uint32_t kAutoPageDelayMs = 60000;
+  const uint32_t now = lv_tick_get();
+  const uint32_t idle_ms = now - last_activity_tick_ms_.load();
+  const bool active = snapshot.lifecycle == PrintLifecycleState::kPreparing ||
+                      snapshot.lifecycle == PrintLifecycleState::kPrinting ||
+                      snapshot.lifecycle == PrintLifecycleState::kPaused;
+  if (active) {
+    auto_page_finished_ms_ = 0;
+    const bool just_started = !auto_page_was_active_;
+    auto_page_was_active_ = true;
+    // Straight to the print view when a job starts; after that, back to it
+    // once the screen has been left alone for a minute on another page.
+    if (active_page_ != kPageIdxMain && (just_started || idle_ms >= kAutoPageDelayMs)) {
+      set_active_page(kPageIdxMain);
+    }
+    return;
+  }
+  if (auto_page_was_active_) {
+    auto_page_was_active_ = false;
+    if (snapshot.lifecycle == PrintLifecycleState::kFinished) {
+      auto_page_finished_ms_ = now == 0 ? 1 : now;
+    }
+  }
+  if (auto_page_finished_ms_ != 0 && now - auto_page_finished_ms_ >= kAutoPageDelayMs &&
+      idle_ms >= kAutoPageDelayMs / 2) {
+    auto_page_finished_ms_ = 0;
+    if (active_page_ != kPageIdxPreview && page_enabled(kPageIdxPreview)) {
+      set_active_page(kPageIdxPreview);
+    }
+  }
 }
 
 void Ui::apply_ring_visual_locked(const PrinterSnapshot& snapshot) {
@@ -1841,7 +1968,42 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
   char progress_buffer[8] = {};
   std::snprintf(progress_buffer, sizeof(progress_buffer), "%d%%", progress);
   set_label_text_if_changed(progress_label_, progress_buffer);
-  const std::string status_text = lifecycle_label(snapshot);
+  // The status words stay lower case inside (they are compared as such); on
+  // screen every word starts with a capital: "Printing", "Bed Level".
+  std::string status_text = lifecycle_label(snapshot);
+  for (size_t i = 0; i < status_text.size(); ++i) {
+    const bool word_start = i == 0 || status_text[i - 1] == ' ' || status_text[i - 1] == '-';
+    if (word_start && status_text[i] >= 'a' && status_text[i] <= 'z') {
+      status_text[i] = static_cast<char>(status_text[i] - 'a' + 'A');
+    }
+  }
+  // "Done 21:45": the wall-clock time the job finished.
+  {
+    const bool job_active = snapshot.lifecycle == PrintLifecycleState::kPreparing ||
+                            snapshot.lifecycle == PrintLifecycleState::kPrinting ||
+                            snapshot.lifecycle == PrintLifecycleState::kPaused;
+    const bool job_done = snapshot.ui_status == "done" ||
+                          snapshot.lifecycle == PrintLifecycleState::kFinished;
+    const std::time_t now = std::time(nullptr);
+    if (job_active) {
+      done_seen_active_ = true;
+      done_at_ = 0;
+    } else if (job_done && done_seen_active_ && done_at_ == 0 && now >= 1700000000) {
+      done_at_ = now;
+    } else if (!job_done) {
+      done_at_ = 0;
+      done_seen_active_ = false;
+    }
+    // The cloud's end time wins (it survives a restart of this device).
+    const std::time_t done_time =
+        snapshot.job_end_epoch > 0 ? static_cast<std::time_t>(snapshot.job_end_epoch) : done_at_;
+    if (done_time_enabled_ && job_done && done_time != 0) {
+      std::tm local{};
+      if (localtime_r(&done_time, &local) != nullptr) {
+        status_text += " " + format_wall_clock(local, clock_format_24h_);
+      }
+    }
+  }
   set_label_text_if_changed(status_label_, status_text);
 
   // detail_text() covers errors / HMS warnings / current job name — anything
@@ -1926,6 +2088,35 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
     set_label_text_if_changed(filament_value_label_, filament);
   }
 
+  // Layer pace, measured since the first layer change this display saw.
+  double seconds_per_layer = 0.0;
+  {
+    const std::time_t now = std::time(nullptr);
+    if (snapshot.lifecycle == PrintLifecycleState::kPrinting && snapshot.current_layer > 0) {
+      if (pace_layer_ == 0 || snapshot.current_layer < pace_layer_) {
+        pace_layer_ = snapshot.current_layer;  // new job or first look: no start yet
+        pace_time_ = 0;
+      } else if (pace_time_ == 0 && snapshot.current_layer > pace_layer_) {
+        pace_layer_ = snapshot.current_layer;  // a layer just began: start timing
+        pace_time_ = now;
+      } else if (pace_time_ > 0 && snapshot.current_layer >= pace_layer_ + 2 && now > pace_time_) {
+        seconds_per_layer = static_cast<double>(now - pace_time_) /
+                            static_cast<double>(snapshot.current_layer - pace_layer_);
+      }
+    }
+  }
+  const std::string pause = pause_info_enabled_
+                                ? pause_text(snapshot, clock_format_24h_, seconds_per_layer)
+                                : std::string();
+  set_hidden(pause_label_, pause.empty());
+  if (!pause.empty()) {
+    if (pause_label_hex_ != arc_colors_.paused) {
+      pause_label_hex_ = arc_colors_.paused;
+      lv_obj_set_style_text_color(pause_label_, lv_color_hex(pause_label_hex_), 0);
+    }
+    set_label_text_if_changed(pause_label_, pause);
+  }
+
   const std::string remaining =
       show_eta_ ? eta_text(snapshot, clock_format_24h_) : remaining_text(snapshot);
   set_label_text_if_changed(remaining_label_, remaining);
@@ -1993,7 +2184,7 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
   if (ams_count > 0 && render_ams) {
     last_rendered_ams_signature_ = ams_signature;
     compute_ams_tray_errors(snapshot);
-    const bool show_unit_labels = ams_count > 1;
+    const bool show_unit_labels = true;  // name the unit even when there is only one
     for (int u = 0; u < kMaxAmsUnits; ++u) {
       if (u < ams_count) {
         render_ams_unit(u, snapshot, show_unit_labels);
@@ -2034,6 +2225,25 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
     }
     set_label_text_if_changed(page2_time_label_, clock_text);
     set_label_text_if_changed(page2_remaining_label_, remaining_text(snapshot));
+    // Date under the time, always; the remaining-time row only while a job runs.
+    const bool job_running = snapshot.lifecycle == PrintLifecycleState::kPreparing ||
+                             snapshot.lifecycle == PrintLifecycleState::kPrinting ||
+                             snapshot.lifecycle == PrintLifecycleState::kPaused;
+    std::string date_text;
+    if (now >= 1700000000) {
+      std::tm local{};
+      char buffer[32] = {};
+      if (localtime_r(&now, &local) != nullptr &&
+          std::strftime(buffer, sizeof(buffer), " %b %Y", &local) > 0) {
+        date_text = std::to_string(local.tm_mday) + buffer;  // "13 Dec 2026"
+      }
+    }
+    const bool show_date = clock_date_enabled_ && !date_text.empty();
+    if (page2_date_label_ != nullptr) {
+      set_label_text_if_changed(page2_date_label_, date_text);
+      set_hidden(page2_date_label_, !show_date);
+    }
+    set_hidden(page2_remaining_row_, !job_running && show_date);
   }
 
   update_print_buttons_locked(snapshot);
@@ -2101,12 +2311,13 @@ void Ui::build_ams_page(int unit_idx) {
   // Unit header label ("AMS 1..4") — created always, hidden by default.
   ams_unit_label_[unit_idx] = lv_label_create(page);
   char unit_label_buf[16];
-  std::snprintf(unit_label_buf, sizeof(unit_label_buf), "AMS %d", unit_idx + 1);
+  std::snprintf(unit_label_buf, sizeof(unit_label_buf), "AMS %c", static_cast<char>('A' + unit_idx));  // as Bambu names them
   set_label_text_if_changed(ams_unit_label_[unit_idx], unit_label_buf);
   lv_obj_set_style_text_font(ams_unit_label_[unit_idx], &dosis_32, 0);
   lv_obj_set_style_text_color(ams_unit_label_[unit_idx], lv_color_hex(0xFFFFFF), 0);
   lv_obj_set_style_text_align(ams_unit_label_[unit_idx], LV_TEXT_ALIGN_CENTER, 0);
-  lv_obj_align(ams_unit_label_[unit_idx], LV_ALIGN_TOP_MID, 0, 60);
+  // Between the old 60 (touched the battery %) and 110 (too low).
+  lv_obj_align(ams_unit_label_[unit_idx], LV_ALIGN_TOP_MID, 0, 76);
   lv_obj_add_flag(ams_unit_label_[unit_idx], LV_OBJ_FLAG_HIDDEN);
 
   // Gray shelf background (behind upper half of pills)
@@ -2421,12 +2632,29 @@ void Ui::render_ams_unit(int unit_idx, const PrinterSnapshot& snapshot, bool sho
     set_hidden(ams_unit_label_[unit_idx], !show_unit_label);
   }
 
-  const bool ext_spool_active =
+  // Show the external spool whenever one is loaded, not only while it feeds:
+  // on dual-nozzle printers it sits on one nozzle while the AMS feeds the
+  // other. The green arrow still marks only the spool in use.
+  const bool ext_spool_feeding =
       unit_idx == 0 && (snapshot.tray_now == 254 || snapshot.tray_tar == 254);
+  const bool ext_spool_active =
+      ext_spool_feeding ||
+      (unit_idx == 0 && ext_spool_show_loaded_ && snapshot.ams->external_spool.present);
+  const PrinterModel model = snapshot.local_model != PrinterModel::kUnknown
+                                 ? snapshot.local_model
+                                 : snapshot.cloud_model;
+  const bool ext_right =
+      ext_spool_side_pref_ == 2 ||
+      (ext_spool_side_pref_ == 0 &&
+       (model == PrinterModel::kX2D || model == PrinterModel::kH2D ||
+        model == PrinterModel::kH2DPro));
+  const int ams_shift = ext_right ? -38 : 38;  // AMS moves away from the spool
 
   // Dynamic ext-spool layout shrink — only on AMS page 0.
-  if (unit_idx == 0 && ext_spool_active != ams_ext_spool_shown_) {
+  if (unit_idx == 0 &&
+      (ext_spool_active != ams_ext_spool_shown_ || ext_right != ams_ext_spool_right_)) {
     ams_ext_spool_shown_ = ext_spool_active;
+    ams_ext_spool_right_ = ext_right;
     if (ext_spool_active) {
       for (int i = 0; i < kMaxAmsTrays; ++i) {
         lv_obj_set_size(ams_tray_col_[0][i], 58, LV_SIZE_CONTENT);
@@ -2436,12 +2664,13 @@ void Ui::render_ams_unit(int unit_idx, const PrinterSnapshot& snapshot, bool sho
         lv_obj_set_size(ams_tray_fill_[0][i], 54, 0);
       }
       lv_obj_set_size(ams_shelf_[0], 275, 85);
-      lv_obj_align(ams_shelf_[0], LV_ALIGN_CENTER, 38, -55);
+      lv_obj_align(ams_shelf_[0], LV_ALIGN_CENTER, ams_shift, -55);
       lv_obj_set_size(ams_base_[0], 300, 80);
-      lv_obj_align(ams_base_[0], LV_ALIGN_CENTER, 38, 19);
+      lv_obj_align(ams_base_[0], LV_ALIGN_CENTER, ams_shift, 19);
       lv_obj_set_size(ams_tray_row_[0], 310, LV_SIZE_CONTENT);
-      lv_obj_align(ams_tray_row_[0], LV_ALIGN_CENTER, 38, -30);
-      lv_obj_align(ams_ext_col_, LV_ALIGN_CENTER, -155, -30);
+      lv_obj_align(ams_tray_row_[0], LV_ALIGN_CENTER, ams_shift, -30);
+      // Drawn on the side it hangs on the printer (right on H2D/X2D).
+      lv_obj_align(ams_ext_col_, LV_ALIGN_CENTER, ext_right ? 155 : -155, -30);
       lv_obj_clear_flag(ams_ext_col_, LV_OBJ_FLAG_HIDDEN);
     } else {
       for (int i = 0; i < kMaxAmsTrays; ++i) {
@@ -2482,7 +2711,10 @@ void Ui::render_ams_unit(int unit_idx, const PrinterSnapshot& snapshot, bool sho
     lv_obj_set_style_border_width(ams_ext_rect_, 1, 0);
     lv_obj_set_style_border_color(ams_ext_rect_, lv_color_hex(0x555555), 0);
     lv_obj_set_style_outline_width(ams_ext_rect_, 0, 0);
-    lv_obj_set_style_bg_color(ams_ext_arrow_, lv_color_hex(0x4ADE80), 0);
+    // Same colours as the AMS slot arrows: green in use, dark grey otherwise.
+    lv_obj_set_style_bg_color(ams_ext_arrow_,
+                              lv_color_hex(ext_spool_feeding ? 0x4ADE80 : 0x1F1F1F), 0);
+    lv_obj_invalidate(ams_ext_arrow_);
     const char* mat_label = !ext.material_type.empty() ? ext.material_type.c_str() : "";
     set_label_text_if_changed(ams_ext_mat_, mat_label);
   }
@@ -2699,6 +2931,9 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_clear_flag(status_arc_, LV_OBJ_FLAG_SCROLLABLE);
   enable_touch_bubble(status_arc_);
 
+  // Red edge on every page but the print view while the printer reports an
+  // error (Error Alert setting). On the top layer, ignoring touches.
+
   progress_label_ = lv_label_create(lv_layer_top());
   set_label_text_if_changed(progress_label_, "--%");
   lv_obj_set_style_text_font(progress_label_, dosis40, 0);
@@ -2756,7 +2991,7 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_clear_flag(logo_image_, LV_OBJ_FLAG_SCROLLABLE);
 
   status_label_ = lv_label_create(page1_);
-  set_label_text_if_changed(status_label_, "waiting...");
+  set_label_text_if_changed(status_label_, "Waiting...");
   lv_obj_set_style_text_font(status_label_, dosis40, 0);
   lv_obj_set_style_text_color(status_label_, lv_color_hex(0xFFFFFF), 0);
   lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, kMainStatusY);
@@ -2798,6 +3033,12 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_clear_flag(layer_row_, LV_OBJ_FLAG_SCROLLABLE);
 
   layer_label_ = lv_label_create(layer_row_);
+  // Next planned pause, in amber under the layer row (hidden when none).
+  pause_label_ = lv_label_create(page1_);
+  lv_obj_set_style_text_font(pause_label_, info20, 0);
+  lv_obj_set_style_text_color(pause_label_, lv_color_hex(0xF59E0B), 0);
+  lv_obj_align(pause_label_, LV_ALIGN_CENTER, 0, kLayerRowY + 28);
+  lv_obj_add_flag(pause_label_, LV_OBJ_FLAG_HIDDEN);
   set_label_text_if_changed(layer_label_, "Layer: -- / --");
   lv_obj_set_style_text_font(layer_label_, dosis32, 0);
   lv_obj_set_style_text_color(layer_label_, lv_color_hex(0xDDDDDD), 0);
@@ -2996,6 +3237,15 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_align(page2_time_label_, LV_ALIGN_CENTER, 0, kClockTimeY);
   enable_touch_bubble(page2_time_label_);
 
+  page2_date_label_ = lv_label_create(page2_);
+  set_label_text_if_changed(page2_date_label_, "");
+  lv_obj_set_style_text_font(page2_date_label_, dosis40, 0);
+  lv_obj_set_style_text_color(page2_date_label_, lv_color_hex(0x87CEEB), 0);
+  // Right under the big digits (centre -20, ~3.1x dosis_40, digits end ~+25).
+  lv_obj_align(page2_date_label_, LV_ALIGN_CENTER, 0, 62);
+  lv_obj_add_flag(page2_date_label_, LV_OBJ_FLAG_HIDDEN);
+  enable_touch_bubble(page2_date_label_);
+
   page2_remaining_row_ = lv_obj_create(page2_);
   make_transparent(page2_remaining_row_);
   lv_obj_set_size(page2_remaining_row_, kRemainingRowWidth, LV_SIZE_CONTENT);
@@ -3065,7 +3315,7 @@ esp_err_t Ui::build_dashboard() {
   // --- Page 4: self settings (display brightness + device IP) ---
   brightness_track_ = lv_obj_create(page4_);
   lv_obj_set_size(brightness_track_, kBrightnessBarWidth, kBrightnessBarHeight);
-  lv_obj_set_style_radius(brightness_track_, kBrightnessBarWidth / 2, 0);
+  lv_obj_set_style_radius(brightness_track_, kBrightnessBarHeight / 2, 0);
   lv_obj_set_style_bg_color(brightness_track_, lv_color_hex(0x1A1A1A), 0);
   lv_obj_set_style_bg_opa(brightness_track_, LV_OPA_COVER, 0);
   lv_obj_set_style_border_color(brightness_track_, lv_color_hex(0x444444), 0);
@@ -3077,28 +3327,48 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_clear_flag(brightness_track_, LV_OBJ_FLAG_CLICKABLE);
   enable_touch_bubble(brightness_track_);
 
-  // Fill grows from the bottom of the track. Height is set per current
+  // Fill grows from the left of the track. Width is set per current
   // brightness by apply_brightness_fill_locked().
   brightness_fill_ = lv_obj_create(brightness_track_);
-  lv_obj_set_size(brightness_fill_, kBrightnessBarWidth, 0);
-  lv_obj_set_style_radius(brightness_fill_, kBrightnessBarWidth / 2, 0);
+  lv_obj_set_size(brightness_fill_, 0, kBrightnessBarHeight);
+  lv_obj_set_style_radius(brightness_fill_, kBrightnessBarHeight / 2, 0);
   // Reuses the existing ring/accent color so the control matches the rest of
   // the UI instead of introducing a new color.
   lv_obj_set_style_bg_color(brightness_fill_, lv_color_hex(arc_colors_.printing), 0);
   lv_obj_set_style_bg_opa(brightness_fill_, LV_OPA_COVER, 0);
   lv_obj_set_style_border_width(brightness_fill_, 0, 0);
   lv_obj_set_style_pad_all(brightness_fill_, 0, 0);
-  lv_obj_align(brightness_fill_, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_align(brightness_fill_, LV_ALIGN_LEFT_MID, 0, 0);
   lv_obj_clear_flag(brightness_fill_, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_clear_flag(brightness_fill_, LV_OBJ_FLAG_CLICKABLE);
   enable_touch_bubble(brightness_fill_);
 
-  settings_brightness_label_ = lv_label_create(page4_);
+  settings_brightness_label_ = lv_label_create(brightness_track_);
   set_label_text_if_changed(settings_brightness_label_, "--%");
   lv_obj_set_style_text_font(settings_brightness_label_, dosis32, 0);
   lv_obj_set_style_text_color(settings_brightness_label_, lv_color_hex(0xFFFFFF), 0);
-  lv_obj_align(settings_brightness_label_, LV_ALIGN_CENTER, 0, kBrightnessLabelY);
+  lv_obj_center(settings_brightness_label_);
   enable_touch_bubble(settings_brightness_label_);
+
+  auto make_glyph = [&](const char* text, int x) {
+    lv_obj_t* glyph = lv_label_create(page4_);
+    set_label_text_if_changed(glyph, text);
+    // Montserrat carries LVGL's symbol glyphs; Dosis has no "+".
+    lv_obj_set_style_text_font(glyph, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(glyph, lv_color_hex(0xA0A0A0), 0);
+    lv_obj_align(glyph, LV_ALIGN_CENTER, x, kBrightnessBarY);
+    enable_touch_bubble(glyph);
+    return glyph;
+  };
+  brightness_minus_label_ = make_glyph(LV_SYMBOL_MINUS, -kBrightnessGlyphX);
+  brightness_title_label_ = lv_label_create(page4_);
+  set_label_text_if_changed(brightness_title_label_, "Brightness");
+  lv_obj_set_style_text_font(brightness_title_label_, info20, 0);
+  lv_obj_set_style_text_color(brightness_title_label_, lv_color_hex(0xA0A0A0), 0);
+  lv_obj_align(brightness_title_label_, LV_ALIGN_CENTER, 0,
+               kBrightnessBarY - kBrightnessBarHeight / 2 - 22);
+  enable_touch_bubble(brightness_title_label_);
+  brightness_plus_label_ = make_glyph(LV_SYMBOL_PLUS, kBrightnessGlyphX);
 
   settings_ip_label_ = lv_label_create(page4_);
   set_label_text_if_changed(settings_ip_label_, "No Wi-Fi");
@@ -3109,6 +3379,30 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_set_style_text_color(settings_ip_label_, lv_color_hex(0xA0A0A0), 0);
   lv_obj_align(settings_ip_label_, LV_ALIGN_CENTER, 0, kSettingsIpLabelY);
   enable_touch_bubble(settings_ip_label_);
+
+  // Running firmware version, above the IP.
+  settings_fw_label_ = lv_label_create(page4_);
+  set_label_text_if_changed(settings_fw_label_, firmware_label());
+  lv_obj_set_width(settings_fw_label_, 280);
+  lv_label_set_long_mode(settings_fw_label_, LV_LABEL_LONG_CLIP);
+  lv_obj_set_style_text_align(settings_fw_label_, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_font(settings_fw_label_, info20, 0);
+  lv_obj_set_style_text_color(settings_fw_label_, lv_color_hex(0x707070), 0);
+  lv_obj_align(settings_fw_label_, LV_ALIGN_CENTER, 0, kSettingsIpLabelY - 26);
+  enable_touch_bubble(settings_fw_label_);
+
+  // After a rejected update the bootloader went back to this firmware.
+  settings_fw_note_label_ = lv_label_create(page4_);
+  const std::string failed_version = failed_update_version();
+  set_label_text_if_changed(settings_fw_note_label_,
+                            failed_version.empty() ? "" : "Update failed:\n" + failed_version);
+  lv_obj_set_width(settings_fw_note_label_, 300);
+  lv_label_set_long_mode(settings_fw_note_label_, LV_LABEL_LONG_WRAP);
+  lv_obj_set_style_text_align(settings_fw_note_label_, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_font(settings_fw_note_label_, info20, 0);
+  lv_obj_set_style_text_color(settings_fw_note_label_, lv_color_hex(0xF59E0B), 0);
+  lv_obj_align(settings_fw_note_label_, LV_ALIGN_CENTER, 0, kSettingsIpLabelY - 78);
+  enable_touch_bubble(settings_fw_note_label_);
 
   lv_obj_add_event_cb(screen_, &Ui::screen_event_cb, LV_EVENT_ALL, this);
   // Boot to the tab chosen in Web Config (Display Preferences > Default
@@ -3226,6 +3520,11 @@ void Ui::apply_page_visibility() {
   set_hidden(brightness_track_, !on_page4);
   set_hidden(settings_brightness_label_, !on_page4);
   set_hidden(settings_ip_label_, !on_page4);
+  set_hidden(settings_fw_label_, !on_page4);
+  set_hidden(settings_fw_note_label_, !on_page4 || failed_update_version().empty());
+  set_hidden(brightness_minus_label_, !on_page4);
+  set_hidden(brightness_plus_label_, !on_page4);
+  set_hidden(brightness_title_label_, !on_page4);
 
   // Overlay + page0 opacity are driven by apply_page0_parallax.
   // When not scrolling, snap to final state.
@@ -3554,6 +3853,39 @@ void Ui::handle_screen_event(lv_event_t* event) {
     gesture_start_x_ = point.x;
     gesture_start_y_ = point.y;
     gesture_start_brightness_ = user_brightness_percent_;
+    brightness_bar_drag_ = false;
+    brightness_bar_step_ = 0;
+    if (active_page_ == kPageIdxSelfSettings && brightness_track_ != nullptr) {
+      // Touching the bar sets brightness where the finger is (and follows a
+      // drag); touching the - / + beside it steps by 10 on release.
+      lv_area_t bar = {};
+      lv_obj_get_coords(brightness_track_, &bar);
+      const int slop = kBrightnessTouchSlopPx;
+      if (point.y >= bar.y1 - slop && point.y <= bar.y2 + slop) {
+        if (point.x >= bar.x1 - 4 && point.x <= bar.x2 + 4) {
+          brightness_bar_drag_ = true;
+        } else if (point.x < bar.x1 && point.x >= bar.x1 - 2 * kBrightnessGlyphX / 3) {
+          brightness_bar_step_ = -10;
+        } else if (point.x > bar.x2 && point.x <= bar.x2 + 2 * kBrightnessGlyphX / 3) {
+          brightness_bar_step_ = 10;
+        }
+      }
+      if (brightness_bar_drag_ || brightness_bar_step_ != 0) {
+        set_pager_scroll_locked(true);
+      }
+      if (brightness_bar_drag_) {
+        set_brightness_from_bar_x_locked(point.x);
+      }
+    }
+    return;
+  }
+
+  if (code == LV_EVENT_PRESSING && gesture_active_ &&
+      (brightness_bar_drag_ || brightness_bar_step_ != 0)) {
+    note_activity(false);
+    if (brightness_bar_drag_) {
+      set_brightness_from_bar_x_locked(point.x);
+    }
     return;
   }
 
@@ -3639,6 +3971,22 @@ void Ui::handle_screen_event(lv_event_t* event) {
     if (!overlay_visible_ && !scrolling_ && !swipe_switched_) {
       portal_unlock_requested_.store(true);
     }
+    return;
+  }
+
+  if ((code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) && gesture_active_ &&
+      (brightness_bar_drag_ || brightness_bar_step_ != 0)) {
+    note_activity(false);
+    gesture_active_ = false;
+    swipe_switched_ = false;
+    set_pager_scroll_locked(false);
+    if (brightness_bar_step_ != 0 && code == LV_EVENT_RELEASED) {
+      set_brightness_percent(std::clamp(user_brightness_percent_ + brightness_bar_step_,
+                                        kManualMinBrightnessPercent, 100));
+    }
+    brightness_bar_drag_ = false;
+    brightness_bar_step_ = 0;
+    brightness_save_pending_ = true;
     return;
   }
 
@@ -3784,6 +4132,14 @@ void Ui::set_brightness_percent(int brightness_percent) {
   apply_brightness_fill_locked();
 }
 
+void Ui::set_brightness_from_bar_x_locked(int x) {
+  lv_area_t bar = {};
+  lv_obj_get_coords(brightness_track_, &bar);
+  const int width = std::max(1, static_cast<int>(bar.x2 - bar.x1));
+  const int pct = ((x - bar.x1) * 100 + width / 2) / width;
+  set_brightness_percent(std::clamp(pct, kManualMinBrightnessPercent, 100));
+}
+
 void Ui::set_initial_brightness_percent(int percent) {
   initial_brightness_percent_ = std::clamp(percent, kManualMinBrightnessPercent, 100);
 }
@@ -3805,8 +4161,10 @@ void Ui::apply_brightness_fill_locked() {
   }
 
   const int pct = std::clamp(user_brightness_percent_, 0, 100);
-  const int fill_height = (kBrightnessBarHeight * pct) / 100;
-  lv_obj_set_height(brightness_fill_, fill_height);
+  // Never narrower than the bar is tall, so the rounded end stays round.
+  const int fill_width =
+      pct <= 0 ? 0 : std::max(kBrightnessBarHeight, (kBrightnessBarWidth * pct) / 100);
+  lv_obj_set_width(brightness_fill_, fill_width);
 
   char buffer[8] = {};
   std::snprintf(buffer, sizeof(buffer), "%d%%", pct);
@@ -3816,6 +4174,7 @@ void Ui::apply_brightness_fill_locked() {
 void Ui::note_activity(bool wake_display_now) {
   last_activity_tick_ms_.store(lv_tick_get());
   if (wake_display_now) {
+    manual_screen_off_.store(false);
     wake_display();
   }
 }
@@ -3835,6 +4194,49 @@ void Ui::wake_display() {
 
 void Ui::request_wake_display() {
   note_activity(true);
+}
+
+void Ui::handle_hardware_button(HardwareButtonEvent event) {
+  if (!initialized_ || event == HardwareButtonEvent::kNone) {
+    return;
+  }
+  if (event == HardwareButtonEvent::kLightToggle) {
+    // PrintSphere's chamber-light toggle (its on-screen trigger, the logo
+    // badge, is gone from this layout); the main loop sends the command.
+    note_activity(true);
+    chamber_light_toggle_requested_.store(true);
+    return;
+  }
+  if (event == HardwareButtonEvent::kScreenToggle) {
+    if (screen_power_mode_ == ScreenPowerMode::kAwake && !manual_screen_off_.load()) {
+      // update_power_save does the actual switch-off, with its TE-safe pause.
+      manual_screen_off_.store(true);
+    } else {
+      note_activity(true);
+    }
+    return;
+  }
+  if (screen_power_mode_ != ScreenPowerMode::kAwake || manual_screen_off_.load()) {
+    note_activity(true);
+    return;
+  }
+  note_activity(false);
+  LvglLockGuard lock(500, "hw_button");
+  if (!lock.locked()) {
+    return;
+  }
+  if (event == HardwareButtonEvent::kMainPage) {
+    set_active_page(kPageIdxMain);
+    return;
+  }
+  int page = active_page_;
+  for (int step = 0; step <= kPageIdxLast; ++step) {
+    page = page >= kPageIdxLast ? 0 : page + 1;
+    if (page_enabled(page)) {
+      break;
+    }
+  }
+  set_active_page(page);
 }
 
 void Ui::set_battery_display_policy(const BatteryDisplayPolicy& policy) {
@@ -3885,7 +4287,9 @@ void Ui::update_power_save(bool on_battery, bool keep_awake, bool print_active) 
       : battery_display_policy_.off_timeout_idle_s) * 1000U;
 
   ScreenPowerMode target_mode = ScreenPowerMode::kAwake;
-  if (!keep_awake && (on_battery || battery_display_policy_.usb_power_save_enabled)) {
+  if (manual_screen_off_.load()) {
+    target_mode = ScreenPowerMode::kOff;
+  } else if (!keep_awake && (on_battery || battery_display_policy_.usb_power_save_enabled)) {
     if (battery_display_policy_.screen_off_enabled && idle_ms >= off_timeout) {
       target_mode = ScreenPowerMode::kOff;
     } else if (battery_display_policy_.dim_enabled && idle_ms >= dim_timeout) {

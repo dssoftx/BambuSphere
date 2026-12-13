@@ -57,6 +57,7 @@ idf_component_register(
         "src/bambu_cloud_client_disabled.cpp"
         "src/config_store.cpp"
         "src/error_lookup.cpp"
+        "src/hardware_buttons.cpp"
         "include/font/dosis_20.c"
         "include/font/dosis_32.c"
         "include/font/dosis_40.c"
@@ -68,6 +69,7 @@ idf_component_register(
         "src/printer_client_pool.cpp"
         "src/printer_state.cpp"
         "src/debug_log_buffer.cpp"
+        "src/build_info.cpp"
         "src/dev_diagnostics.cpp"
         "src/setup_portal.cpp"
         "src/serial_provisioner.cpp"
@@ -96,6 +98,17 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     ${PRINTSPHERE_DEV_DIAGNOSTICS_COMPILE_DEFINE}
     ${PRINTSPHERE_CLOUD_COMPILE_DEFINE}
 )
+
+# Build time for the version label, refreshed on every build.
+set(PRINTSPHERE_BUILD_STAMP_C "${CMAKE_CURRENT_BINARY_DIR}/build_stamp.c")
+execute_process(COMMAND ${CMAKE_COMMAND} -DOUT=${PRINTSPHERE_BUILD_STAMP_C}
+                -P ${CMAKE_CURRENT_SOURCE_DIR}/build_stamp.cmake)
+add_custom_target(printsphere_build_stamp
+    COMMAND ${CMAKE_COMMAND} -DOUT=${PRINTSPHERE_BUILD_STAMP_C}
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/build_stamp.cmake
+    BYPRODUCTS ${PRINTSPHERE_BUILD_STAMP_C})
+target_sources(${COMPONENT_LIB} PRIVATE ${PRINTSPHERE_BUILD_STAMP_C})
+add_dependencies(${COMPONENT_LIB} printsphere_build_stamp)
 
 if("${PRINTSPHERE_HW_COMPILE_DEFINE}" STREQUAL "PRINTSPHERE_HW_VARIANT_AMOLED_1_75=1")
     idf_component_get_property(PRINTSPHERE_BSP_DIR esp32_s3_touch_amoled_1_75 COMPONENT_DIR)

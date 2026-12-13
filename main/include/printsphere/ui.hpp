@@ -1,5 +1,8 @@
 #pragma once
 
+#include <ctime>
+
+#include "printsphere/hardware_buttons.hpp"
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -43,6 +46,15 @@ class Ui {
   void set_clock_format_24h(bool use_24h);
   // Optional "Layer: X / Y" line under the printer name on the main page.
   void set_show_layer_lines(bool show);
+  // side: 0 = auto (right on H2D/X2D), 1 = left, 2 = right.
+  void set_ext_spool_prefs(int side, bool show_loaded);
+  // Clock page a minute after a print ends; print view while a print runs
+  // (immediately when it starts, after a minute without touches otherwise).
+  void set_auto_page_enabled(bool enabled) { auto_page_enabled_ = enabled; }
+  void set_done_time_enabled(bool enabled) { done_time_enabled_ = enabled; }
+  void set_clock_date_enabled(bool enabled) { clock_date_enabled_ = enabled; }
+  void set_pause_info_enabled(bool enabled) { pause_info_enabled_ = enabled; }
+  void set_error_alert_enabled(bool enabled) { error_alert_enabled_ = enabled; }
   // Tab shown after boot. Must be called before initialize().
   void set_default_screen(DefaultScreen screen);
   void apply_snapshot(const PrinterSnapshot& snapshot);
@@ -91,6 +103,10 @@ class Ui {
   void update_printer_cards(const std::vector<PrinterCardInfo>& cards);
   int consume_printer_switch_request();
   void request_wake_display();
+  // A side-button action (main loop): next page, main page, screen off / on,
+  // or chamber light.
+  // A press on a dark screen only wakes it.
+  void handle_hardware_button(HardwareButtonEvent event);
   // Applied the next time initialize() runs (i.e. must be called before it).
   // Lets Application seed the display with a brightness value persisted in
   // NVS instead of always booting to a fixed default.
@@ -260,6 +276,9 @@ class Ui {
   lv_obj_t* page2_remaining_row_ = nullptr;
   lv_obj_t* page2_remaining_prefix_label_ = nullptr;
   lv_obj_t* page2_remaining_label_ = nullptr;
+  lv_obj_t* page2_date_label_ = nullptr;
+  lv_obj_t* settings_fw_label_ = nullptr;
+  lv_obj_t* settings_fw_note_label_ = nullptr;
   // Print-control buttons on the preview page. Visible while a job is in
   // Printing/Paused/Preparing state. The pause button toggles between
   // pause/resume based on lifecycle. The stop button requires LV_EVENT_LONG_PRESSED
@@ -311,6 +330,12 @@ class Ui {
   lv_coord_t gesture_start_x_ = 0;
   lv_coord_t gesture_start_y_ = 0;
   int gesture_start_brightness_ = 80;
+  bool brightness_bar_drag_ = false;  // finger went down on the brightness bar
+  int brightness_bar_step_ = 0;       // -10 / +10 when it went down on - or +
+  lv_obj_t* brightness_minus_label_ = nullptr;
+  lv_obj_t* brightness_title_label_ = nullptr;
+  lv_obj_t* brightness_plus_label_ = nullptr;
+  void set_brightness_from_bar_x_locked(int x);
   int active_page_ = 0;
   // Page the current swipe gesture started on; used for the page-advance
   // threshold decision when the finger is released (handle_pager_event).
@@ -326,6 +351,9 @@ class Ui {
   uint32_t last_rendered_ams_signature_ = UINT32_MAX;
   std::atomic<uint32_t> last_activity_tick_ms_{0};
   ScreenPowerMode screen_power_mode_ = ScreenPowerMode::kAwake;
+  // Set by the PWR button; update_power_save keeps the screen off until a
+  // touch, a button or a print-state change wakes it.
+  std::atomic<bool> manual_screen_off_{false};
   std::string last_ui_status_;
   bool last_print_active_ = false;
   std::string last_diag_status_;
@@ -355,6 +383,25 @@ class Ui {
   BatteryDisplayPolicy battery_display_policy_{};
   bool clock_format_24h_ = true;
   bool show_layer_lines_ = false;
+  int ext_spool_side_pref_ = 0;
+  bool ext_spool_show_loaded_ = true;
+  bool ams_ext_spool_right_ = false;
+  bool auto_page_enabled_ = false;
+  bool done_time_enabled_ = false;
+  bool clock_date_enabled_ = false;
+  bool pause_info_enabled_ = true;
+  uint16_t pace_layer_ = 0;  // layer pace for the planned-pause countdown
+  std::time_t pace_time_ = 0;
+  bool error_alert_enabled_ = false;
+  bool error_alert_active_ = false;
+  lv_obj_t* pause_label_ = nullptr;
+  uint32_t pause_label_hex_ = 0;
+  void error_alert_check_locked(const PrinterSnapshot& snapshot);
+  std::time_t done_at_ = 0;          // when the current job was seen to finish
+  bool done_seen_active_ = false;
+  bool auto_page_was_active_ = false;
+  uint32_t auto_page_finished_ms_ = 0;
+  void auto_page_check_locked(const PrinterSnapshot& snapshot);
   DefaultScreen default_screen_ = DefaultScreen::kMain;
   // True while the configured default screen is the AMS tab but no AMS unit
   // has been reported yet (AMS pages only become enabled once the first

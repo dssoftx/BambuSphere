@@ -5,6 +5,9 @@
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_panel_interface.h"
 #include "esp_lcd_panel_io.h"
+#include "esp_lcd_panel_io_interface.h"
+#include "driver/i2c_master.h"
+#include <sys/cdefs.h>
 #include "esp_lcd_panel_io_additions.h"
 
 #include "esp_err.h"
@@ -32,6 +35,12 @@ static const char *TAG = "ESP32-S3-Touch-AMOLED-1.75";
 
 #define BSP_LCD_DMA_STAGING_ROWS (4)
 static i2c_master_bus_handle_t i2c_handle = NULL; // I2C Handle
+static bool board_is_175c = false;                 // set in bsp_i2c_init()
+
+bool bsp_board_is_175c(void)
+{
+    return board_is_175c;
+}
 static bool i2c_initialized = false;
 static esp_io_expander_handle_t io_expander = NULL; // IO expander tca9554 handle
 static lv_indev_t *disp_indev = NULL;
@@ -426,6 +435,11 @@ esp_err_t bsp_i2c_init(void)
 
     i2c_initialized = true;
 
+    // The plain 1.75 has a TCA9554 IO expander on the bus; the cased 1.75C
+    // does not. Used only for defaults (the C's speaker sits in the case).
+    board_is_175c = i2c_master_probe(i2c_handle, BSP_IO_EXPANDER_I2C_ADDRESS, 50) != ESP_OK;
+    ESP_LOGI(TAG, "Board: %s", board_is_175c ? "1.75C (no TCA9554)" : "1.75 (TCA9554 found)");
+
     return ESP_OK;
 }
 
@@ -805,6 +819,118 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
     return ret;
 }
 
+/*
+ * Touch panel IO over I2C with a bounded timeout.
+ *
+ * IDF's esp_lcd_new_panel_io_i2c() passes -1 (wait forever) to the I2C master
+ * driver. The touch controller is read from inside the LVGL task while it holds
+ * the LVGL lock, and it shares the bus with the AXP2101 PMU and the audio
+ * codecs. One transfer that never completes therefore left the LVGL task
+ * blocked for good: screen frozen, touch and side buttons dead, every UI update
+ * failing on the lock. Here each transfer gives up after
+ * BSP_TOUCH_I2C_TIMEOUT_MS; a missed touch sample is harmless, and repeated
+ * failures reset the bus.
+ */
+#define BSP_TOUCH_I2C_TIMEOUT_MS 50
+#define BSP_TOUCH_I2C_FAILS_BEFORE_RESET 3
+
+typedef struct {
+    esp_lcd_panel_io_t base;
+    i2c_master_dev_handle_t dev;
+    i2c_master_bus_handle_t bus;
+    uint32_t consecutive_failures;
+} bsp_touch_io_t;
+
+static void bsp_touch_io_note(bsp_touch_io_t *io, esp_err_t err)
+{
+    if (err == ESP_OK) {
+        io->consecutive_failures = 0;
+        return;
+    }
+    io->consecutive_failures++;
+    if (io->consecutive_failures == 1 || (io->consecutive_failures % 50) == 0) {
+        ESP_LOGW(TAG, "touch I2C transfer failed (%s), %" PRIu32 " in a row",
+                 esp_err_to_name(err), io->consecutive_failures);
+    }
+    if ((io->consecutive_failures % BSP_TOUCH_I2C_FAILS_BEFORE_RESET) == 0) {
+        const esp_err_t reset_err = i2c_master_bus_reset(io->bus);
+        ESP_LOGW(TAG, "touch I2C: bus reset (%s)", esp_err_to_name(reset_err));
+    }
+}
+
+static esp_err_t bsp_touch_io_rx_param(esp_lcd_panel_io_t *io, int lcd_cmd, void *param, size_t param_size)
+{
+    bsp_touch_io_t *touch_io = __containerof(io, bsp_touch_io_t, base);
+    esp_err_t err;
+    if (lcd_cmd >= 0) {
+        const uint8_t cmd = (uint8_t)lcd_cmd;
+        err = i2c_master_transmit_receive(touch_io->dev, &cmd, 1, param, param_size, BSP_TOUCH_I2C_TIMEOUT_MS);
+    } else {
+        err = i2c_master_receive(touch_io->dev, param, param_size, BSP_TOUCH_I2C_TIMEOUT_MS);
+    }
+    bsp_touch_io_note(touch_io, err);
+    return err;
+}
+
+static esp_err_t bsp_touch_io_tx_param(esp_lcd_panel_io_t *io, int lcd_cmd, const void *param, size_t param_size)
+{
+    bsp_touch_io_t *touch_io = __containerof(io, bsp_touch_io_t, base);
+    uint8_t cmd = (uint8_t)lcd_cmd;
+    i2c_master_transmit_multi_buffer_info_t buffers[2] = {
+        {.write_buffer = &cmd, .buffer_size = lcd_cmd >= 0 ? 1U : 0U},
+        {.write_buffer = (uint8_t *)param, .buffer_size = param != NULL ? param_size : 0U},
+    };
+    const esp_err_t err = i2c_master_multi_buffer_transmit(touch_io->dev, buffers, 2, BSP_TOUCH_I2C_TIMEOUT_MS);
+    bsp_touch_io_note(touch_io, err);
+    return err;
+}
+
+static esp_err_t bsp_touch_io_tx_color(esp_lcd_panel_io_t *io, int lcd_cmd, const void *color, size_t color_size)
+{
+    (void)io; (void)lcd_cmd; (void)color; (void)color_size;
+    return ESP_ERR_NOT_SUPPORTED;
+}
+
+static esp_err_t bsp_touch_io_del(esp_lcd_panel_io_t *io)
+{
+    bsp_touch_io_t *touch_io = __containerof(io, bsp_touch_io_t, base);
+    i2c_master_bus_rm_device(touch_io->dev);
+    free(touch_io);
+    return ESP_OK;
+}
+
+static esp_err_t bsp_touch_io_register_event_callbacks(esp_lcd_panel_io_t *io, const esp_lcd_panel_io_callbacks_t *cbs, void *user_ctx)
+{
+    (void)io; (void)cbs; (void)user_ctx;
+    return ESP_OK;
+}
+
+static esp_err_t bsp_touch_new_io(i2c_master_bus_handle_t bus, uint16_t dev_addr, uint32_t scl_speed_hz,
+                                  esp_lcd_panel_io_handle_t *ret_io)
+{
+    bsp_touch_io_t *touch_io = calloc(1, sizeof(bsp_touch_io_t));
+    ESP_RETURN_ON_FALSE(touch_io != NULL, ESP_ERR_NO_MEM, TAG, "no memory for touch IO");
+    const i2c_device_config_t dev_cfg = {
+        .dev_addr_length = I2C_ADDR_BIT_LEN_7,
+        .device_address = dev_addr,
+        .scl_speed_hz = scl_speed_hz,
+    };
+    const esp_err_t err = i2c_master_bus_add_device(bus, &dev_cfg, &touch_io->dev);
+    if (err != ESP_OK) {
+        free(touch_io);
+        ESP_LOGE(TAG, "touch I2C device add failed: %s", esp_err_to_name(err));
+        return err;
+    }
+    touch_io->bus = bus;
+    touch_io->base.rx_param = bsp_touch_io_rx_param;
+    touch_io->base.tx_param = bsp_touch_io_tx_param;
+    touch_io->base.tx_color = bsp_touch_io_tx_color;
+    touch_io->base.del = bsp_touch_io_del;
+    touch_io->base.register_event_callbacks = bsp_touch_io_register_event_callbacks;
+    *ret_io = &touch_io->base;
+    return ESP_OK;
+}
+
 esp_err_t bsp_touch_new(const bsp_display_cfg_t *cfg, esp_lcd_touch_handle_t *ret_touch)
 {
     assert(cfg != NULL);
@@ -830,7 +956,8 @@ esp_err_t bsp_touch_new(const bsp_display_cfg_t *cfg, esp_lcd_touch_handle_t *re
     esp_lcd_panel_io_handle_t tp_io_handle = NULL;
     esp_lcd_panel_io_i2c_config_t tp_io_config = ESP_LCD_TOUCH_IO_I2C_CST9217_CONFIG();
     tp_io_config.scl_speed_hz = CONFIG_BSP_I2C_CLK_SPEED_HZ;
-    ESP_RETURN_ON_ERROR(esp_lcd_new_panel_io_i2c(i2c_handle, &tp_io_config, &tp_io_handle), TAG, "");
+    ESP_RETURN_ON_ERROR(bsp_touch_new_io(i2c_handle, tp_io_config.dev_addr, tp_io_config.scl_speed_hz, &tp_io_handle),
+                        TAG, "touch IO init failed");
     return esp_lcd_touch_new_i2c_cst9217(tp_io_handle, &tp_cfg, ret_touch);
 }
 
