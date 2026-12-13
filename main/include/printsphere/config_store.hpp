@@ -181,6 +181,9 @@ class ConfigStore {
   esp_err_t save_done_time_enabled(bool enabled) const;
   bool load_auto_page_enabled() const;
   esp_err_t save_auto_page_enabled(bool enabled) const;
+  // Web debug log (/api/debug/log + Debug Console); off by default.
+  bool load_debug_log_enabled() const;
+  esp_err_t save_debug_log_enabled(bool enabled) const;
   esp_err_t save_buttons_swapped(bool swapped) const;
   // Tab shown after boot. Defaults to the main dashboard (existing behavior).
   DefaultScreen load_default_screen() const;

@@ -12,6 +12,8 @@ tools/*
 !tools/patches/*.ps1
 !tools/package_initial_flash.py
 !tools/package_release.ps1
+!tools/ota_push.py
+!tools/ota_build_push.sh
 release/*
 !release/RELEASE_NOTES_v*.md
 !release/archive/

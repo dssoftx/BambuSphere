@@ -1,6 +1,5 @@
 #pragma once
 
-#ifdef PRINTSPHERE_DEBUG_BUILD
 
 #include <cstddef>
 #include <string>
@@ -22,4 +21,3 @@ size_t debug_log_end_offset();
 
 }  // namespace printsphere
 
-#endif  // PRINTSPHERE_DEBUG_BUILD

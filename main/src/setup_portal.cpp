@@ -16,6 +16,8 @@
 #include "esp_https_ota.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_app_desc.h"
+#include "printsphere/build_info.hpp"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
@@ -1026,7 +1028,8 @@ esp_err_t SetupPortal::start() {
   config.server_port = 80;
   config.stack_size = 12288;  // 8192 was too small — handle_root builds ~40KB HTML on the stack
   // Leave some headroom for portal endpoints so feature additions do not silently exhaust slots.
-  config.max_uri_handlers = 32;
+  // 33 handlers now that /api/debug/log is in every build; 40 leaves room.
+  config.max_uri_handlers = 40;
   config.recv_wait_timeout = 30;
 
   ESP_RETURN_ON_ERROR(httpd_start(&server_, &config), kTag, "httpd_start failed");
@@ -1286,7 +1289,6 @@ esp_err_t SetupPortal::start() {
   ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &ota_status_uri), kTag,
                       "ota status handler failed");
 
-#ifdef PRINTSPHERE_DEBUG_BUILD
   httpd_uri_t debug_log_uri = {};
   debug_log_uri.uri = "/api/debug/log";
   debug_log_uri.method = HTTP_GET;
@@ -1294,7 +1296,6 @@ esp_err_t SetupPortal::start() {
   debug_log_uri.user_ctx = this;
   ESP_RETURN_ON_ERROR(httpd_register_uri_handler(server_, &debug_log_uri), kTag,
                       "debug log handler failed");
-#endif
 
   ESP_LOGI(kTag, "Setup portal started");
   return ESP_OK;
@@ -1330,6 +1331,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   const bool error_alert_cfg = portal->config_store_.load_error_alert_enabled();
   const bool clock_date_cfg = portal->config_store_.load_clock_date_enabled();
   const bool pause_info_cfg = portal->config_store_.load_pause_info_enabled();
+  const bool debug_log_cfg = portal->config_store_.load_debug_log_enabled();
   const DefaultScreen default_screen_cfg = portal->config_store_.load_default_screen();
   const PrinterProfile active_profile = portal->config_store_.load_active_printer_profile();
   const PrinterConnection printer = active_profile.to_connection();
@@ -1933,6 +1935,10 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
     html += std::string("<option value=\"false\"") + (!auto_page_cfg ? " selected" : "") + ">Off</option>";
     html += std::string("<option value=\"true\"") + (auto_page_cfg ? " selected" : "") +
             ">On: print view while printing, clock 1 min after</option></select></div>";
+    html += "<div class=\"field\"><label for=\"debug_log\">Web Debug Log</label><select id=\"debug_log\">";
+    html += std::string("<option value=\"false\"") + (!debug_log_cfg ? " selected" : "") + ">Off</option>";
+    html += std::string("<option value=\"true\"") + (debug_log_cfg ? " selected" : "") +
+            ">On (Debug Console, /api/debug/log)</option></select></div>";
     html += "<div class=\"field\"><label for=\"ext_side\">External Spool Side</label><select id=\"ext_side\">";
     html += std::string("<option value=\"auto\"") + (ext_side_cfg == "auto" ? " selected" : "") + ">Auto (right on H2D / X2D)</option>";
     html += std::string("<option value=\"left\"") + (ext_side_cfg == "left" ? " selected" : "") + ">Left</option>";
@@ -2541,11 +2547,10 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
     end_collapsible_section();
   }
 
-#ifdef PRINTSPHERE_DEBUG_BUILD
-  if (show_connection_steps) {
+  if (show_connection_steps && debug_log_cfg) {
     begin_collapsible_section(
         "Debug Console",
-        "Live ESP-IDF log stream captured on-device. Only available in debug builds.",
+        "Live log captured on the device (Display Preferences > Web Debug Log).",
         "DBG", "idle", false);
     html += "<div style=\"background:#161b22;border:1px solid #30363d;border-radius:8px;"
             "padding:10px 14px;margin-bottom:12px;font-size:12.5px;line-height:1.6;"
@@ -2571,7 +2576,6 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
     html += "</div>";
     end_collapsible_section();
   }
-#endif
 
   html += "<section class=\"footer-card\">";
   html += "<div class=\"actions\">";
@@ -2604,7 +2608,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += "const displayRotationApplyHint=document.getElementById('display-rotation-apply-hint');";
   html += "const clockFormatSelect=document.getElementById('clock_format');";
   html += "const showLayerLinesSelect=document.getElementById('show_layer_lines');";
-  html += "const extSideSelect=document.getElementById('ext_side');const extShowSelect=document.getElementById('ext_show');const btnLayoutSelect=document.getElementById('btn_layout');const autoPageSelect=document.getElementById('auto_page');const doneTimeSelect=document.getElementById('done_time');const error_alertSelect=document.getElementById('error_alert');const clock_dateSelect=document.getElementById('clock_date');const pause_infoSelect=document.getElementById('pause_info');";
+  html += "const extSideSelect=document.getElementById('ext_side');const extShowSelect=document.getElementById('ext_show');const btnLayoutSelect=document.getElementById('btn_layout');const autoPageSelect=document.getElementById('auto_page');const doneTimeSelect=document.getElementById('done_time');const error_alertSelect=document.getElementById('error_alert');const clock_dateSelect=document.getElementById('clock_date');const pause_infoSelect=document.getElementById('pause_info');const debugLogSelect=document.getElementById('debug_log');";
   html += "const defaultScreenSelect=document.getElementById('default_screen');";
   html += "const displayPrefsApplyButton=document.getElementById('display-prefs-apply-button');";
   html += "const displayPrefsApplyHint=document.getElementById('display-prefs-apply-hint');";
@@ -2706,7 +2710,8 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += std::string(",error_alert:") + (error_alert_cfg ? "true" : "false");
   html += std::string(",clock_date:") + (clock_date_cfg ? "true" : "false");
   html += std::string(",pause_info:") + (pause_info_cfg ? "true" : "false");
-  html += std::string(",auto_page:") + (auto_page_cfg ? "true" : "false");
+  html += std::string(",auto_page:") + (auto_page_cfg ? "true" : "false") +
+          ",debug_log:" + (debug_log_cfg ? "true" : "false");
   html += ",default_screen:\"";
   html += to_string(default_screen_cfg);
   html += "\"";
@@ -2930,6 +2935,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
               "||(error_alertSelect&&(valueOf('error_alert')==='true')!==(savedConfig.error_alert===true))"
               "||(doneTimeSelect&&(valueOf('done_time')==='true')!==(savedConfig.done_time===true))"
               "||(autoPageSelect&&(valueOf('auto_page')==='true')!==(savedConfig.auto_page===true))"
+              "||(debugLogSelect&&(valueOf('debug_log')==='true')!==(savedConfig.debug_log===true))"
               "||screenNow!==(savedConfig.default_screen||'main');"
           "displayPrefsApplyButton.classList.toggle('hidden',!changed);"
           "displayPrefsApplyHint.classList.toggle('hidden',!changed);"
@@ -3050,18 +3056,18 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "catch(error){setStatus('Rotation change failed','The request to the ESP could not be completed.',8000);displayRotationApplyButton.disabled=false;updateDisplayRotationControls();}});}";
   html += "if(clockFormatSelect){clockFormatSelect.addEventListener('change',updateDisplayPrefsControls);}";
   html += "if(showLayerLinesSelect){showLayerLinesSelect.addEventListener('change',updateDisplayPrefsControls);}";
-  html += "[extSideSelect,extShowSelect,btnLayoutSelect,clock_dateSelect,pause_infoSelect,error_alertSelect,doneTimeSelect,autoPageSelect].forEach(function(el){if(el){el.addEventListener('change',updateDisplayPrefsControls);}});";
+  html += "[extSideSelect,extShowSelect,btnLayoutSelect,clock_dateSelect,pause_infoSelect,error_alertSelect,doneTimeSelect,autoPageSelect,debugLogSelect].forEach(function(el){if(el){el.addEventListener('change',updateDisplayPrefsControls);}});";
   html += "if(defaultScreenSelect){defaultScreenSelect.addEventListener('change',updateDisplayPrefsControls);}";
   html += "if(displayPrefsApplyButton){displayPrefsApplyButton.addEventListener('click',async()=>{"
           "const clock_format=valueOf('clock_format')||'24';const show_layer_lines=valueOf('show_layer_lines')==='true';"
           "const default_screen=defaultScreenSelect?(valueOf('default_screen')||'main'):(savedConfig.default_screen||'main');"
           "const ext_side=extSideSelect?valueOf('ext_side'):savedConfig.ext_side;const ext_show=extShowSelect?valueOf('ext_show'):savedConfig.ext_show;const btn_layout=btnLayoutSelect?valueOf('btn_layout'):savedConfig.btn_layout;"
-          "const clock_date=clock_dateSelect?valueOf('clock_date')==='true':savedConfig.clock_date===true;const pause_info=pause_infoSelect?valueOf('pause_info')==='true':savedConfig.pause_info===true;const error_alert=error_alertSelect?valueOf('error_alert')==='true':savedConfig.error_alert===true;const done_time=doneTimeSelect?valueOf('done_time')==='true':savedConfig.done_time===true;const auto_page=autoPageSelect?valueOf('auto_page')==='true':savedConfig.auto_page===true;"
-          "if(clock_format===(savedConfig.clock_format||'24')&&show_layer_lines===(savedConfig.show_layer_lines===true)&&default_screen===(savedConfig.default_screen||'main')&&ext_side===savedConfig.ext_side&&ext_show===savedConfig.ext_show&&btn_layout===savedConfig.btn_layout&&clock_date===(savedConfig.clock_date===true)&&pause_info===(savedConfig.pause_info===true)&&error_alert===(savedConfig.error_alert===true)&&done_time===(savedConfig.done_time===true)&&auto_page===(savedConfig.auto_page===true)){updateDisplayPrefsControls();return;}"
+          "const clock_date=clock_dateSelect?valueOf('clock_date')==='true':savedConfig.clock_date===true;const pause_info=pause_infoSelect?valueOf('pause_info')==='true':savedConfig.pause_info===true;const error_alert=error_alertSelect?valueOf('error_alert')==='true':savedConfig.error_alert===true;const done_time=doneTimeSelect?valueOf('done_time')==='true':savedConfig.done_time===true;const auto_page=autoPageSelect?valueOf('auto_page')==='true':savedConfig.auto_page===true;const debug_log=debugLogSelect?valueOf('debug_log')==='true':savedConfig.debug_log===true;"
+          "if(clock_format===(savedConfig.clock_format||'24')&&show_layer_lines===(savedConfig.show_layer_lines===true)&&default_screen===(savedConfig.default_screen||'main')&&ext_side===savedConfig.ext_side&&ext_show===savedConfig.ext_show&&btn_layout===savedConfig.btn_layout&&clock_date===(savedConfig.clock_date===true)&&pause_info===(savedConfig.pause_info===true)&&error_alert===(savedConfig.error_alert===true)&&done_time===(savedConfig.done_time===true)&&auto_page===(savedConfig.auto_page===true)&&debug_log===(savedConfig.debug_log===true)){updateDisplayPrefsControls();return;}"
           "displayPrefsApplyButton.disabled=true;setStatus('Applying display preferences...','Saving the display preferences and restarting the ESP now.',15000);"
-          "try{const response=await fetch('/api/display-prefs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clock_format,show_layer_lines,default_screen,ext_side,ext_show,btn_layout,clock_date,pause_info,error_alert,done_time,auto_page})});"
+          "try{const response=await fetch('/api/display-prefs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clock_format,show_layer_lines,default_screen,ext_side,ext_show,btn_layout,clock_date,pause_info,error_alert,done_time,auto_page,debug_log})});"
           "const body=await response.json().catch(()=>({}));"
-          "if(response.ok){savedConfig.clock_format=clock_format;savedConfig.show_layer_lines=show_layer_lines;savedConfig.default_screen=default_screen;savedConfig.ext_side=ext_side;savedConfig.ext_show=ext_show;savedConfig.btn_layout=btn_layout;savedConfig.clock_date=clock_date;savedConfig.pause_info=pause_info;savedConfig.error_alert=error_alert;savedConfig.done_time=done_time;savedConfig.auto_page=auto_page;updateDisplayPrefsControls();setStatus('Saved. Restarting ESP...','The connection will drop briefly during reboot.',30000);}"
+          "if(response.ok){savedConfig.clock_format=clock_format;savedConfig.show_layer_lines=show_layer_lines;savedConfig.default_screen=default_screen;savedConfig.ext_side=ext_side;savedConfig.ext_show=ext_show;savedConfig.btn_layout=btn_layout;savedConfig.clock_date=clock_date;savedConfig.pause_info=pause_info;savedConfig.error_alert=error_alert;savedConfig.done_time=done_time;savedConfig.auto_page=auto_page;savedConfig.debug_log=debug_log;updateDisplayPrefsControls();setStatus('Saved. Restarting ESP...','The connection will drop briefly during reboot.',30000);}"
           "else{setStatus(body.error||'Display preferences change failed',body.detail||'The new display preferences could not be saved.',8000);displayPrefsApplyButton.disabled=false;updateDisplayPrefsControls();}}"
           "catch(error){setStatus('Display preferences change failed','The request to the ESP could not be completed.',8000);displayPrefsApplyButton.disabled=false;updateDisplayPrefsControls();}});}";
   html += "if(portalLockSelect){portalLockSelect.addEventListener('change',updatePortalAccessControls);}";
@@ -3447,7 +3453,6 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += "})();";
   html += "</script>";
 
-#ifdef PRINTSPHERE_DEBUG_BUILD
   // Debug console JS — isolated IIFE, runs only in debug builds.
   html += "<script>";
   html += "(function(){";
@@ -3489,7 +3494,6 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "});}";
   html += "})();";
   html += "</script>";
-#endif
   html += "</main></body></html>";
 
   httpd_resp_set_type(request, "text/html");
@@ -3513,6 +3517,16 @@ esp_err_t SetupPortal::handle_health(httpd_req_t* request) {
 
   std::string body = "{";
   body += "\"status\":\"ok\",";
+  {
+    // Which firmware is running: lets tools/ota_push.py confirm an update.
+    const esp_app_desc_t* app = esp_app_get_description();
+    char sha[65] = {};
+    esp_app_get_elf_sha256(sha, sizeof(sha));
+    body += "\"fw_version\":\"" + std::string(app->version) + "\",\"fw_built\":\"" +
+            std::string(app->date) + " " + std::string(app->time) + "\",\"fw_sha\":\"" +
+            std::string(sha) + "\",\"fw_label\":\"" + firmware_label() + "\",\"fw_update_failed\":\"" +
+            failed_update_version() + "\",";
+  }
   body += "\"portal\":\"setup\"";
   append_portal_access_fields(&body, access);
   if (request_authorized) {
@@ -3922,6 +3936,10 @@ esp_err_t SetupPortal::handle_config_post(httpd_req_t* request) {
 
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -4004,6 +4022,10 @@ esp_err_t SetupPortal::handle_source_mode_post(httpd_req_t* request) {
 
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -4036,6 +4058,10 @@ esp_err_t SetupPortal::handle_display_rotation_post(httpd_req_t* request) {
 
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -4082,6 +4108,8 @@ esp_err_t SetupPortal::handle_display_prefs_post(httpd_req_t* request) {
       read_bool_field(root, "clock_date", portal->config_store_.load_clock_date_enabled());
   const bool pause_info =
       read_bool_field(root, "pause_info", portal->config_store_.load_pause_info_enabled());
+  const bool debug_log =
+      read_bool_field(root, "debug_log", portal->config_store_.load_debug_log_enabled());
   cJSON_Delete(root);
 
   ESP_RETURN_ON_ERROR(portal->config_store_.save_clock_date_enabled(clock_date), kTag,
@@ -4094,6 +4122,8 @@ esp_err_t SetupPortal::handle_display_prefs_post(httpd_req_t* request) {
                       "save done time failed");
   ESP_RETURN_ON_ERROR(portal->config_store_.save_auto_page_enabled(auto_page), kTag,
                       "save auto page failed");
+  ESP_RETURN_ON_ERROR(portal->config_store_.save_debug_log_enabled(debug_log), kTag,
+                      "save debug log failed");
 
   if (!ext_side_field.empty()) {
     ESP_RETURN_ON_ERROR(portal->config_store_.save_ext_spool_side(ext_side_field), kTag,
@@ -4120,6 +4150,10 @@ esp_err_t SetupPortal::handle_display_prefs_post(httpd_req_t* request) {
 
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -4182,6 +4216,10 @@ esp_err_t SetupPortal::handle_battery_display_post(httpd_req_t* request) {
 
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -4216,6 +4254,10 @@ esp_err_t SetupPortal::handle_portal_access_post(httpd_req_t* request) {
 
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -4254,6 +4296,10 @@ esp_err_t SetupPortal::handle_ams_display_post(httpd_req_t* request) {
 
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -5277,6 +5323,10 @@ esp_err_t SetupPortal::handle_ota_upload(httpd_req_t* request) {
   send_json(request, "{\"status\":\"success\",\"rebooting\":true}");
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
@@ -5477,13 +5527,16 @@ void SetupPortal::ota_url_task(void* context) {
   }
   if (!portal->reboot_requested_) {
     portal->reboot_requested_ = true;
+    // A restart asked for from Web Config shows the firmware works: keep it,
+    // or a save in the first minute after an update would roll it back.
+    // (Here, not in reboot_task: that stack is in PSRAM, no flash writes.)
+    confirm_running_firmware();
     xTaskCreateWithCaps(&SetupPortal::reboot_task, "portal_reboot", 2048, portal, 4, nullptr,
                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   }
   vTaskDelete(nullptr);
 }
 
-#ifdef PRINTSPHERE_DEBUG_BUILD
 esp_err_t SetupPortal::handle_debug_log(httpd_req_t* request) {
   auto* portal = static_cast<SetupPortal*>(request->user_ctx);
   if (portal == nullptr) {
@@ -5491,6 +5544,12 @@ esp_err_t SetupPortal::handle_debug_log(httpd_req_t* request) {
   }
   if (!portal->is_request_authorized(request)) {
     return portal->send_locked_response(request);
+  }
+  if (!portal->config_store_.load_debug_log_enabled()) {
+    httpd_resp_set_status(request, "404 Not Found");
+    httpd_resp_set_type(request, "text/plain; charset=utf-8");
+    return httpd_resp_sendstr(request,
+                              "Web debug log is off (Web Config > Display Preferences).");
   }
 
   // Parse optional ?offset=N query parameter.
@@ -5518,6 +5577,5 @@ esp_err_t SetupPortal::handle_debug_log(httpd_req_t* request) {
   }
   return httpd_resp_send(request, log_text.data(), static_cast<ssize_t>(log_text.size()));
 }
-#endif  // PRINTSPHERE_DEBUG_BUILD
 
 }  // namespace printsphere

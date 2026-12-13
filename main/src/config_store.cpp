@@ -524,6 +524,14 @@ esp_err_t ConfigStore::save_auto_page_enabled(bool enabled) const {
   return save_string("auto_page", enabled ? "1" : "0");
 }
 
+bool ConfigStore::load_debug_log_enabled() const {
+  return parse_bool_or_default(load_string("dbg_log"), false);
+}
+
+esp_err_t ConfigStore::save_debug_log_enabled(bool enabled) const {
+  return save_string("dbg_log", enabled ? "1" : "0");
+}
+
 bool ConfigStore::load_buttons_swapped() const {
   return parse_bool_or_default(load_string("btn_swap"), false);
 }

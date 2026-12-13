@@ -1,4 +1,5 @@
 #include "printsphere/ui.hpp"
+#include "printsphere/build_info.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -61,10 +62,12 @@ constexpr int kMainProgressY = -155;
 // arc at kProgressLabelDefaultY once those pages got their own content.
 constexpr int kRaisedProgressLabelY = -160;
 // Self-settings page (kPageIdxSelfSettings) brightness control layout.
-constexpr int kBrightnessBarWidth = 64;
-constexpr int kBrightnessBarHeight = 220;
-constexpr int kBrightnessBarY = -20;
-constexpr int kBrightnessLabelY = 130;
+// Horizontal bar: "-" left, "+" right, the percentage inside it.
+constexpr int kBrightnessBarWidth = 250;
+constexpr int kBrightnessBarHeight = 60;
+constexpr int kBrightnessBarY = -10;
+constexpr int kBrightnessGlyphX = kBrightnessBarWidth / 2 + 36;
+constexpr int kBrightnessTouchSlopPx = 24;  // touch margin around the bar and glyphs
 // Device IP line, below the brightness percentage on the self-settings page.
 constexpr int kSettingsIpLabelY = 172;
 // Battery overlay (icon + %), shown on the main page. Both sit right of the
@@ -3312,7 +3315,7 @@ esp_err_t Ui::build_dashboard() {
   // --- Page 4: self settings (display brightness + device IP) ---
   brightness_track_ = lv_obj_create(page4_);
   lv_obj_set_size(brightness_track_, kBrightnessBarWidth, kBrightnessBarHeight);
-  lv_obj_set_style_radius(brightness_track_, kBrightnessBarWidth / 2, 0);
+  lv_obj_set_style_radius(brightness_track_, kBrightnessBarHeight / 2, 0);
   lv_obj_set_style_bg_color(brightness_track_, lv_color_hex(0x1A1A1A), 0);
   lv_obj_set_style_bg_opa(brightness_track_, LV_OPA_COVER, 0);
   lv_obj_set_style_border_color(brightness_track_, lv_color_hex(0x444444), 0);
@@ -3324,28 +3327,48 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_clear_flag(brightness_track_, LV_OBJ_FLAG_CLICKABLE);
   enable_touch_bubble(brightness_track_);
 
-  // Fill grows from the bottom of the track. Height is set per current
+  // Fill grows from the left of the track. Width is set per current
   // brightness by apply_brightness_fill_locked().
   brightness_fill_ = lv_obj_create(brightness_track_);
-  lv_obj_set_size(brightness_fill_, kBrightnessBarWidth, 0);
-  lv_obj_set_style_radius(brightness_fill_, kBrightnessBarWidth / 2, 0);
+  lv_obj_set_size(brightness_fill_, 0, kBrightnessBarHeight);
+  lv_obj_set_style_radius(brightness_fill_, kBrightnessBarHeight / 2, 0);
   // Reuses the existing ring/accent color so the control matches the rest of
   // the UI instead of introducing a new color.
   lv_obj_set_style_bg_color(brightness_fill_, lv_color_hex(arc_colors_.printing), 0);
   lv_obj_set_style_bg_opa(brightness_fill_, LV_OPA_COVER, 0);
   lv_obj_set_style_border_width(brightness_fill_, 0, 0);
   lv_obj_set_style_pad_all(brightness_fill_, 0, 0);
-  lv_obj_align(brightness_fill_, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_align(brightness_fill_, LV_ALIGN_LEFT_MID, 0, 0);
   lv_obj_clear_flag(brightness_fill_, LV_OBJ_FLAG_SCROLLABLE);
   lv_obj_clear_flag(brightness_fill_, LV_OBJ_FLAG_CLICKABLE);
   enable_touch_bubble(brightness_fill_);
 
-  settings_brightness_label_ = lv_label_create(page4_);
+  settings_brightness_label_ = lv_label_create(brightness_track_);
   set_label_text_if_changed(settings_brightness_label_, "--%");
   lv_obj_set_style_text_font(settings_brightness_label_, dosis32, 0);
   lv_obj_set_style_text_color(settings_brightness_label_, lv_color_hex(0xFFFFFF), 0);
-  lv_obj_align(settings_brightness_label_, LV_ALIGN_CENTER, 0, kBrightnessLabelY);
+  lv_obj_center(settings_brightness_label_);
   enable_touch_bubble(settings_brightness_label_);
+
+  auto make_glyph = [&](const char* text, int x) {
+    lv_obj_t* glyph = lv_label_create(page4_);
+    set_label_text_if_changed(glyph, text);
+    // Montserrat carries LVGL's symbol glyphs; Dosis has no "+".
+    lv_obj_set_style_text_font(glyph, &lv_font_montserrat_32, 0);
+    lv_obj_set_style_text_color(glyph, lv_color_hex(0xA0A0A0), 0);
+    lv_obj_align(glyph, LV_ALIGN_CENTER, x, kBrightnessBarY);
+    enable_touch_bubble(glyph);
+    return glyph;
+  };
+  brightness_minus_label_ = make_glyph(LV_SYMBOL_MINUS, -kBrightnessGlyphX);
+  brightness_title_label_ = lv_label_create(page4_);
+  set_label_text_if_changed(brightness_title_label_, "Brightness");
+  lv_obj_set_style_text_font(brightness_title_label_, info20, 0);
+  lv_obj_set_style_text_color(brightness_title_label_, lv_color_hex(0xA0A0A0), 0);
+  lv_obj_align(brightness_title_label_, LV_ALIGN_CENTER, 0,
+               kBrightnessBarY - kBrightnessBarHeight / 2 - 22);
+  enable_touch_bubble(brightness_title_label_);
+  brightness_plus_label_ = make_glyph(LV_SYMBOL_PLUS, kBrightnessGlyphX);
 
   settings_ip_label_ = lv_label_create(page4_);
   set_label_text_if_changed(settings_ip_label_, "No Wi-Fi");
@@ -3356,6 +3379,30 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_set_style_text_color(settings_ip_label_, lv_color_hex(0xA0A0A0), 0);
   lv_obj_align(settings_ip_label_, LV_ALIGN_CENTER, 0, kSettingsIpLabelY);
   enable_touch_bubble(settings_ip_label_);
+
+  // Running firmware version, above the IP.
+  settings_fw_label_ = lv_label_create(page4_);
+  set_label_text_if_changed(settings_fw_label_, firmware_label());
+  lv_obj_set_width(settings_fw_label_, 280);
+  lv_label_set_long_mode(settings_fw_label_, LV_LABEL_LONG_CLIP);
+  lv_obj_set_style_text_align(settings_fw_label_, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_font(settings_fw_label_, info20, 0);
+  lv_obj_set_style_text_color(settings_fw_label_, lv_color_hex(0x707070), 0);
+  lv_obj_align(settings_fw_label_, LV_ALIGN_CENTER, 0, kSettingsIpLabelY - 26);
+  enable_touch_bubble(settings_fw_label_);
+
+  // After a rejected update the bootloader went back to this firmware.
+  settings_fw_note_label_ = lv_label_create(page4_);
+  const std::string failed_version = failed_update_version();
+  set_label_text_if_changed(settings_fw_note_label_,
+                            failed_version.empty() ? "" : "Update failed:\n" + failed_version);
+  lv_obj_set_width(settings_fw_note_label_, 300);
+  lv_label_set_long_mode(settings_fw_note_label_, LV_LABEL_LONG_WRAP);
+  lv_obj_set_style_text_align(settings_fw_note_label_, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_style_text_font(settings_fw_note_label_, info20, 0);
+  lv_obj_set_style_text_color(settings_fw_note_label_, lv_color_hex(0xF59E0B), 0);
+  lv_obj_align(settings_fw_note_label_, LV_ALIGN_CENTER, 0, kSettingsIpLabelY - 78);
+  enable_touch_bubble(settings_fw_note_label_);
 
   lv_obj_add_event_cb(screen_, &Ui::screen_event_cb, LV_EVENT_ALL, this);
   // Boot to the tab chosen in Web Config (Display Preferences > Default
@@ -3473,6 +3520,11 @@ void Ui::apply_page_visibility() {
   set_hidden(brightness_track_, !on_page4);
   set_hidden(settings_brightness_label_, !on_page4);
   set_hidden(settings_ip_label_, !on_page4);
+  set_hidden(settings_fw_label_, !on_page4);
+  set_hidden(settings_fw_note_label_, !on_page4 || failed_update_version().empty());
+  set_hidden(brightness_minus_label_, !on_page4);
+  set_hidden(brightness_plus_label_, !on_page4);
+  set_hidden(brightness_title_label_, !on_page4);
 
   // Overlay + page0 opacity are driven by apply_page0_parallax.
   // When not scrolling, snap to final state.
@@ -3801,6 +3853,39 @@ void Ui::handle_screen_event(lv_event_t* event) {
     gesture_start_x_ = point.x;
     gesture_start_y_ = point.y;
     gesture_start_brightness_ = user_brightness_percent_;
+    brightness_bar_drag_ = false;
+    brightness_bar_step_ = 0;
+    if (active_page_ == kPageIdxSelfSettings && brightness_track_ != nullptr) {
+      // Touching the bar sets brightness where the finger is (and follows a
+      // drag); touching the - / + beside it steps by 10 on release.
+      lv_area_t bar = {};
+      lv_obj_get_coords(brightness_track_, &bar);
+      const int slop = kBrightnessTouchSlopPx;
+      if (point.y >= bar.y1 - slop && point.y <= bar.y2 + slop) {
+        if (point.x >= bar.x1 - 4 && point.x <= bar.x2 + 4) {
+          brightness_bar_drag_ = true;
+        } else if (point.x < bar.x1 && point.x >= bar.x1 - 2 * kBrightnessGlyphX / 3) {
+          brightness_bar_step_ = -10;
+        } else if (point.x > bar.x2 && point.x <= bar.x2 + 2 * kBrightnessGlyphX / 3) {
+          brightness_bar_step_ = 10;
+        }
+      }
+      if (brightness_bar_drag_ || brightness_bar_step_ != 0) {
+        set_pager_scroll_locked(true);
+      }
+      if (brightness_bar_drag_) {
+        set_brightness_from_bar_x_locked(point.x);
+      }
+    }
+    return;
+  }
+
+  if (code == LV_EVENT_PRESSING && gesture_active_ &&
+      (brightness_bar_drag_ || brightness_bar_step_ != 0)) {
+    note_activity(false);
+    if (brightness_bar_drag_) {
+      set_brightness_from_bar_x_locked(point.x);
+    }
     return;
   }
 
@@ -3886,6 +3971,22 @@ void Ui::handle_screen_event(lv_event_t* event) {
     if (!overlay_visible_ && !scrolling_ && !swipe_switched_) {
       portal_unlock_requested_.store(true);
     }
+    return;
+  }
+
+  if ((code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) && gesture_active_ &&
+      (brightness_bar_drag_ || brightness_bar_step_ != 0)) {
+    note_activity(false);
+    gesture_active_ = false;
+    swipe_switched_ = false;
+    set_pager_scroll_locked(false);
+    if (brightness_bar_step_ != 0 && code == LV_EVENT_RELEASED) {
+      set_brightness_percent(std::clamp(user_brightness_percent_ + brightness_bar_step_,
+                                        kManualMinBrightnessPercent, 100));
+    }
+    brightness_bar_drag_ = false;
+    brightness_bar_step_ = 0;
+    brightness_save_pending_ = true;
     return;
   }
 
@@ -4031,6 +4132,14 @@ void Ui::set_brightness_percent(int brightness_percent) {
   apply_brightness_fill_locked();
 }
 
+void Ui::set_brightness_from_bar_x_locked(int x) {
+  lv_area_t bar = {};
+  lv_obj_get_coords(brightness_track_, &bar);
+  const int width = std::max(1, static_cast<int>(bar.x2 - bar.x1));
+  const int pct = ((x - bar.x1) * 100 + width / 2) / width;
+  set_brightness_percent(std::clamp(pct, kManualMinBrightnessPercent, 100));
+}
+
 void Ui::set_initial_brightness_percent(int percent) {
   initial_brightness_percent_ = std::clamp(percent, kManualMinBrightnessPercent, 100);
 }
@@ -4052,8 +4161,10 @@ void Ui::apply_brightness_fill_locked() {
   }
 
   const int pct = std::clamp(user_brightness_percent_, 0, 100);
-  const int fill_height = (kBrightnessBarHeight * pct) / 100;
-  lv_obj_set_height(brightness_fill_, fill_height);
+  // Never narrower than the bar is tall, so the rounded end stays round.
+  const int fill_width =
+      pct <= 0 ? 0 : std::max(kBrightnessBarHeight, (kBrightnessBarWidth * pct) / 100);
+  lv_obj_set_width(brightness_fill_, fill_width);
 
   char buffer[8] = {};
   std::snprintf(buffer, sizeof(buffer), "%d%%", pct);

@@ -8,6 +8,8 @@
 #include "esp_check.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_ota_ops.h"
+#include "printsphere/debug_log_buffer.hpp"
 #include "esp_pm.h"
 #include "esp_littlefs.h"
 #include "esp_timer.h"
@@ -249,6 +251,9 @@ void Application::run() {
   ESP_LOGI(kTag, "Bootstrapping native PrintSphere project");
 
   ESP_ERROR_CHECK(config_store_.initialize());
+  if (config_store_.load_debug_log_enabled()) {
+    debug_log_init();  // Web Config setting; off by default
+  }
   // Apply persisted timezone before any localtime_r() consumer (UI ETA,
   // logs, etc.). SNTP itself is started later when an IP is acquired.
   time_sync::set_timezone_iana(config_store_.load_timezone_iana());
@@ -423,6 +428,19 @@ void Application::run() {
     }
     const PortalAccessSnapshot portal_access = setup_portal_.access_snapshot();
     const bool wifi_connected = wifi_manager_.is_station_connected();
+    // A new firmware from an OTA update must prove itself: once it has run a
+    // minute with Wi-Fi up (a stuck screen restarts it within 45 s), keep it.
+    // Restarting before that makes the bootloader go back to the previous one.
+    if (!ota_marked_valid_ && wifi_connected && now_ms >= 60000ULL) {
+      ota_marked_valid_ = true;
+      esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+      const esp_partition_t* running = esp_ota_get_running_partition();
+      if (running != nullptr && esp_ota_get_state_partition(running, &state) == ESP_OK &&
+          state == ESP_OTA_IMG_PENDING_VERIFY) {
+        esp_ota_mark_app_valid_cancel_rollback();
+        ESP_LOGI(kTag, "Firmware in %s confirmed; no rollback", running->label);
+      }
+    }
     const std::string wifi_ip = wifi_manager_.station_ip();
     const bool page_transition_active = ui_.is_page_transition_active();
     const bool preview_page_active = ui_.is_page2_active();

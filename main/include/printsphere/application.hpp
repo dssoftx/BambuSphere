@@ -40,6 +40,7 @@ class Application {
   SourceMode source_mode_ = SourceMode::kHybrid;
   SourceMode last_source_mode_ = SourceMode::kHybrid;
   bool last_wifi_connected_ = false;
+  bool ota_marked_valid_ = false;
   bool hybrid_local_gate_open_ = false;
   // Throttles the printer-profile NVS scan feeding update_printer_cards()
   // while the printer-select page isn't active (see the run() loop).

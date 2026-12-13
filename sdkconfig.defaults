@@ -93,3 +93,7 @@ CONFIG_BSP_LCD_TRANS_QUEUE_DEPTH=1
 CONFIG_SPI_MASTER_IN_IRAM=y
 CONFIG_LV_BUILD_EXAMPLES=n
 CONFIG_LV_BUILD_DEMOS=n
+
+# A new OTA firmware must confirm itself (Application: a minute up with Wi-Fi);
+# otherwise the bootloader starts the previous one again.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y

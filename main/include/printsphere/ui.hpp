@@ -277,6 +277,8 @@ class Ui {
   lv_obj_t* page2_remaining_prefix_label_ = nullptr;
   lv_obj_t* page2_remaining_label_ = nullptr;
   lv_obj_t* page2_date_label_ = nullptr;
+  lv_obj_t* settings_fw_label_ = nullptr;
+  lv_obj_t* settings_fw_note_label_ = nullptr;
   // Print-control buttons on the preview page. Visible while a job is in
   // Printing/Paused/Preparing state. The pause button toggles between
   // pause/resume based on lifecycle. The stop button requires LV_EVENT_LONG_PRESSED
@@ -328,6 +330,12 @@ class Ui {
   lv_coord_t gesture_start_x_ = 0;
   lv_coord_t gesture_start_y_ = 0;
   int gesture_start_brightness_ = 80;
+  bool brightness_bar_drag_ = false;  // finger went down on the brightness bar
+  int brightness_bar_step_ = 0;       // -10 / +10 when it went down on - or +
+  lv_obj_t* brightness_minus_label_ = nullptr;
+  lv_obj_t* brightness_title_label_ = nullptr;
+  lv_obj_t* brightness_plus_label_ = nullptr;
+  void set_brightness_from_bar_x_locked(int x);
   int active_page_ = 0;
   // Page the current swipe gesture started on; used for the page-advance
   // threshold decision when the finger is released (handle_pager_event).

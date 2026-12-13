@@ -1,6 +1,5 @@
 #include "printsphere/debug_log_buffer.hpp"
 
-#ifdef PRINTSPHERE_DEBUG_BUILD
 
 #include <algorithm>
 #include <cctype>
@@ -274,4 +273,3 @@ size_t debug_log_end_offset() {
 
 }  // namespace printsphere
 
-#endif  // PRINTSPHERE_DEBUG_BUILD
