@@ -282,6 +282,16 @@ void Application::run() {
   ui_.set_battery_display_policy(config_store_.load_battery_display_policy());
   ui_.set_clock_format_24h(config_store_.load_clock_format_24h());
   ui_.set_show_layer_lines(config_store_.load_show_layer_lines_enabled());
+  ui_.set_auto_page_enabled(config_store_.load_auto_page_enabled());
+  ui_.set_done_time_enabled(config_store_.load_done_time_enabled());
+  ui_.set_clock_date_enabled(config_store_.load_clock_date_enabled());
+  ui_.set_pause_info_enabled(config_store_.load_pause_info_enabled());
+  ui_.set_error_alert_enabled(config_store_.load_error_alert_enabled());
+  {
+    const std::string ext_side = config_store_.load_ext_spool_side();
+    ui_.set_ext_spool_prefs(ext_side == "left" ? 1 : ext_side == "right" ? 2 : 0,
+                            config_store_.load_ext_spool_show_loaded());
+  }
   ui_.set_default_screen(config_store_.load_default_screen());
   ui_.set_initial_brightness_percent(config_store_.load_display_brightness_percent());
   filament_wake_enabled_ = config_store_.load_filament_wake_enabled();

@@ -2296,6 +2296,8 @@ void BambuCloudClient::publish_combined_snapshot() {
   current.preview_title = rest.preview_title;
   current.estimated_filament_weight_g = rest.estimated_filament_weight_g;
   current.estimated_filament_length_mm = rest.estimated_filament_length_mm;
+  current.job_end_epoch = rest.job_end_epoch;
+  current.pause_layers = rest.pause_layers;
   if (current.preview_title.empty() && has_text(live.job_name)) {
     current.preview_title = text_string(live.job_name);
   }
@@ -3565,6 +3567,9 @@ void BambuCloudClient::task_loop() {
   std::string task_meta_task_id;
   uint32_t task_meta_attempts = 0;
   TickType_t task_meta_retry_tick = 0;
+  std::string task_end_task_id;
+  uint32_t task_end_attempts = 0;
+  TickType_t task_end_retry_tick = 0;
   while (true) {
     if (live_runtime_dirty_.exchange(false)) {
       publish_combined_snapshot();
@@ -3879,6 +3884,28 @@ void BambuCloudClient::task_loop() {
     }
     last_preview_fetch_enabled = preview_fetch_enabled;
     last_preview_active_print = active_print;
+
+    // Once a job is done, fetch its entry again for the end time (the first
+    // fetch happened while it was still running).
+    {
+      const CloudLiveRuntimeState live_now = live_runtime_copy();
+      const std::string live_task_id = text_string(live_now.task_id);
+      if (live_task_id != task_end_task_id) {
+        task_end_task_id = live_task_id;
+        task_end_attempts = 0;
+        task_end_retry_tick = 0;
+      }
+      const bool task_end_due =
+          !live_task_id.empty() && live_now.lifecycle == PrintLifecycleState::kFinished &&
+          rest_runtime_copy().job_end_epoch == 0 && task_end_attempts < 5 &&
+          network_ready_.load() && !access_token_.empty() &&
+          (task_end_retry_tick == 0 || now_tick >= task_end_retry_tick);
+      if (task_end_due) {
+        ++task_end_attempts;
+        fetch_latest_preview(preview_fetch_enabled);
+        task_end_retry_tick = now_tick + kCloudPreviewRetryBackoff;
+      }
+    }
 
     // One task-list fetch per new job, so its name and filament weight show
     // up without opening the preview page (which is otherwise the only thing
@@ -4455,6 +4482,35 @@ bool BambuCloudClient::fetch_bindings() {
   return true;
 }
 
+// Cloud task "endTime": ISO-8601 UTC ("2026-12-13T19:45:12Z") or epoch
+// seconds/milliseconds. 0 when absent (job still running) or unparseable.
+static int64_t extract_end_epoch(const cJSON* item) {
+  for (const char* key : {"endTime", "end_time"}) {
+    const cJSON* v = cJSON_GetObjectItemCaseSensitive(item, key);
+    if (cJSON_IsNumber(v) && v->valuedouble > 0) {
+      const double n = v->valuedouble;
+      return static_cast<int64_t>(n > 1e11 ? n / 1000.0 : n);
+    }
+    if (!cJSON_IsString(v) || v->valuestring == nullptr) {
+      continue;
+    }
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    if (std::sscanf(v->valuestring, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) < 5 ||
+        y < 2020 || mo < 1 || mo > 12 || d < 1 || d > 31) {
+      continue;
+    }
+    // Days from civil (UTC), so no dependence on the device's time zone.
+    const int yy = y - (mo <= 2 ? 1 : 0);
+    const int era = yy / 400;
+    const int yoe = yy - era * 400;
+    const int doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = static_cast<int64_t>(era) * 146097 + doe - 719468;
+    return days * 86400 + h * 3600 + mi * 60 + s;
+  }
+  return 0;
+}
+
 bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
   int status_code = 0;
   std::string response_body;
@@ -4640,6 +4696,18 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
   current.preview_title = selected_title;
   current.estimated_filament_weight_g = selected_filament_g;
   current.estimated_filament_length_mm = selected_filament_mm;
+  current.job_end_epoch = selected_item != nullptr ? extract_end_epoch(selected_item) : 0;
+  {
+    const std::string id = selected_item != nullptr ? json_id_text(selected_item, "id") : "";
+    if (id != pause_task_id_) {
+      pause_task_id_ = id;
+      pause_layers_ = id.empty() ? std::vector<uint16_t>{} : fetch_pause_layers(selected_item);
+    }
+    current.pause_layers = pause_layers_;
+  }
+  if (current.job_end_epoch > 0) {
+    ESP_LOGI(kTag, "Cloud task end time: %lld", static_cast<long long>(current.job_end_epoch));
+  }
   // One-shot diagnostic: log the filament estimate we extracted from the
   // cloud task descriptor, plus the top-level item keys when nothing was
   // found. Helps confirm whether `weight` / `length` actually appear in the
@@ -4674,6 +4742,75 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
 
   cJSON_Delete(root);
   return true;
+}
+
+// Planned pauses: the job's custom_gcode_per_layer.xml lists them as
+// <layer top_z="6.6" type="1" .../> (type 1 = pause in Bambu Studio); the
+// layer height comes from plate_N.json. Both are small files the task entry
+// links to (extention.modelInfo.configs[]).
+std::vector<uint16_t> BambuCloudClient::fetch_pause_layers(const cJSON* task_item) {
+  std::vector<uint16_t> layers;
+  const cJSON* ext = child_object(task_item, "extention");
+  const cJSON* info = ext != nullptr ? child_object(ext, "modelInfo") : nullptr;
+  const cJSON* configs = info != nullptr ? cJSON_GetObjectItemCaseSensitive(info, "configs") : nullptr;
+  std::string gcode_url;
+  std::string plate_url;
+  const cJSON* cfg = nullptr;
+  cJSON_ArrayForEach(cfg, configs) {
+    const cJSON* name = cJSON_GetObjectItemCaseSensitive(cfg, "name");
+    const cJSON* url = cJSON_GetObjectItemCaseSensitive(cfg, "url");
+    if (!cJSON_IsString(name) || !cJSON_IsString(url)) continue;
+    const std::string n = name->valuestring;
+    if (n == "custom_gcode_per_layer.xml") {
+      gcode_url = url->valuestring;
+    } else if (n.rfind("plate_", 0) == 0 && n.size() > 5 && n.compare(n.size() - 5, 5, ".json") == 0) {
+      plate_url = url->valuestring;
+    }
+  }
+  if (gcode_url.empty()) return layers;
+  auto xml_blob = download_preview_image(gcode_url);
+  if (xml_blob == nullptr) {
+    ESP_LOGW(kTag, "Planned pauses: download failed");
+    return layers;
+  }
+  const std::string xml(xml_blob->begin(), xml_blob->end());
+  std::vector<float> pause_z;
+  for (size_t pos = xml.find("<layer "); pos != std::string::npos; pos = xml.find("<layer ", pos + 1)) {
+    const size_t end = xml.find('>', pos);
+    if (end == std::string::npos) break;
+    const std::string tag = xml.substr(pos, end - pos);
+    if (tag.find("type=\"1\"") == std::string::npos) continue;
+    const size_t z = tag.find("top_z=\"");
+    if (z == std::string::npos) continue;
+    pause_z.push_back(std::strtof(tag.c_str() + z + 7, nullptr));
+  }
+  if (pause_z.empty()) return layers;
+
+  float layer_height = 0.2f;
+  if (!plate_url.empty()) {
+    auto plate_blob = download_preview_image(plate_url);
+    if (plate_blob != nullptr) {
+      const std::string text(plate_blob->begin(), plate_blob->end());
+      cJSON* plate = cJSON_Parse(text.c_str());
+      const cJSON* objects = plate != nullptr ? cJSON_GetObjectItemCaseSensitive(plate, "bbox_objects") : nullptr;
+      const cJSON* first = cJSON_IsArray(objects) ? cJSON_GetArrayItem(objects, 0) : nullptr;
+      const cJSON* lh = first != nullptr ? cJSON_GetObjectItemCaseSensitive(first, "layer_height") : nullptr;
+      if (cJSON_IsNumber(lh) && lh->valuedouble > 0.01) {
+        layer_height = static_cast<float>(lh->valuedouble);
+      }
+      cJSON_Delete(plate);
+    }
+  }
+  for (const float z : pause_z) {
+    const long layer = std::lround(z / layer_height);
+    if (layer > 0 && layer < 65535) {
+      layers.push_back(static_cast<uint16_t>(layer));
+      ESP_LOGI(kTag, "Planned pause at z=%.2f mm -> layer %ld (layer height %.2f)",
+               static_cast<double>(z), layer, static_cast<double>(layer_height));
+    }
+  }
+  std::sort(layers.begin(), layers.end());
+  return layers;
 }
 
 std::shared_ptr<std::vector<uint8_t>> BambuCloudClient::download_preview_image(const std::string& url) {

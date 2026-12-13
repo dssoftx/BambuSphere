@@ -126,6 +126,7 @@ struct ArcColorScheme {
   uint32_t setup = 0xF0A64B;
   uint32_t offline = 0xFFFFFF;
   uint32_t unknown = 0x888888;
+  uint32_t paused = 0xF59E0B;  // status ring/text while paused; planned-pause line
 };
 
 class ConfigStore {
@@ -158,8 +159,28 @@ class ConfigStore {
   // Defaults to off (existing behavior, unchanged from before this setting
   // existed).
   bool load_show_layer_lines_enabled() const;
+  // AMS page: which side the external spool is drawn ("auto", "left", "right")
+  // and whether it shows whenever loaded or only while feeding.
+  std::string load_ext_spool_side() const;
+  esp_err_t save_ext_spool_side(const std::string& side) const;
+  bool load_ext_spool_show_loaded() const;
+  esp_err_t save_ext_spool_show_loaded(bool show_loaded) const;
   // Side buttons: false = PWR pages / BOOT screen+light, true = swapped.
   bool load_buttons_swapped() const;
+  // Clock page a minute after a print ends, print view while one runs.
+  // "Done 21:45": the time a print finished, next to Done in the status.
+  bool load_done_time_enabled() const;
+  // Date under the time on the clock page.
+  bool load_clock_date_enabled() const;
+  esp_err_t save_clock_date_enabled(bool enabled) const;
+  bool load_pause_info_enabled() const;
+  esp_err_t save_pause_info_enabled(bool enabled) const;
+  // On a printer error: jump to the print view, red ring on the other pages.
+  bool load_error_alert_enabled() const;
+  esp_err_t save_error_alert_enabled(bool enabled) const;
+  esp_err_t save_done_time_enabled(bool enabled) const;
+  bool load_auto_page_enabled() const;
+  esp_err_t save_auto_page_enabled(bool enabled) const;
   esp_err_t save_buttons_swapped(bool swapped) const;
   // Tab shown after boot. Defaults to the main dashboard (existing behavior).
   DefaultScreen load_default_screen() const;

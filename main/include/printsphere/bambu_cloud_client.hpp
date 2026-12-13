@@ -76,6 +76,8 @@ struct BambuCloudSnapshot {
   // Slicer estimates from the most recent task descriptor; 0 when unknown.
   float estimated_filament_weight_g = 0.0f;
   float estimated_filament_length_mm = 0.0f;
+  int64_t job_end_epoch = 0;
+  std::vector<uint16_t> pause_layers;  // planned pauses (slicer), layer numbers
   int print_error_code = 0;
   int hw_switch_state = -1;
   int tray_now = -1;
@@ -170,6 +172,8 @@ class BambuCloudClient {
     // Slicer estimates from the most recent task descriptor; 0 when unknown.
     float estimated_filament_weight_g = 0.0f;
     float estimated_filament_length_mm = 0.0f;
+    int64_t job_end_epoch = 0;  // cloud task endTime (UTC seconds); 0 while running/unknown
+    std::vector<uint16_t> pause_layers{};  // planned pauses (slicer), layer numbers
   };
 
   void set_config_store(const ConfigStore* config_store) { config_store_ = config_store; }
@@ -399,6 +403,10 @@ class BambuCloudClient {
   std::string tfa_key_{};
   std::string pending_verification_code_{};
   std::string cached_preview_url_{};
+  // Planned pauses of the selected task, fetched once per task id.
+  std::string pause_task_id_{};
+  std::vector<uint16_t> pause_layers_{};
+  std::vector<uint16_t> fetch_pause_layers(const cJSON* task_item);
   std::shared_ptr<std::vector<uint8_t>> cached_preview_blob_{};
   // HTTP failure tracking / pacing (see perform_json_request()). Only
   // touched from the cloud task.
