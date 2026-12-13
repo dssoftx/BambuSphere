@@ -330,6 +330,10 @@ DefaultScreen ConfigStore::load_default_screen() const {
   return parse_default_screen(load_string("boot_screen"));
 }
 
+bool ConfigStore::has_audio_volume() const {
+  return !load_string("audio_vol").empty();
+}
+
 int ConfigStore::load_audio_volume_percent() const {
   const std::string s = load_string("audio_vol");
   if (s.empty()) {
@@ -460,6 +464,14 @@ esp_err_t ConfigStore::save_clock_format_24h(bool use_24h) const {
 
 esp_err_t ConfigStore::save_show_layer_lines_enabled(bool enabled) const {
   return save_string("layer_lines", enabled ? "1" : "0");
+}
+
+bool ConfigStore::load_buttons_swapped() const {
+  return parse_bool_or_default(load_string("btn_swap"), false);
+}
+
+esp_err_t ConfigStore::save_buttons_swapped(bool swapped) const {
+  return save_string("btn_swap", swapped ? "1" : "0");
 }
 
 esp_err_t ConfigStore::save_default_screen(DefaultScreen screen) const {

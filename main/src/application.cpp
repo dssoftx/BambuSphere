@@ -1,4 +1,5 @@
 #include "printsphere/application.hpp"
+#include "printsphere/hardware_buttons.hpp"
 
 #include <cstring>
 #include <vector>
@@ -199,7 +200,8 @@ PrintLifecycleState lifecycle_after_print_command(PrintCommand cmd) {
 void wait_for_next_iteration(Ui& ui, TickType_t delay) {
   TickType_t remaining = delay;
   while (remaining > 0) {
-    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request()) {
+    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request() ||
+        hardware_buttons().has_pending()) {
       break;
     }
     const bool touch_wake_poll_active = ui.screen_power_mode() == ScreenPowerMode::kOff;
@@ -212,7 +214,8 @@ void wait_for_next_iteration(Ui& ui, TickType_t delay) {
     vTaskDelay(slice);
     remaining -= slice;
 
-    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request()) {
+    if (ui.has_chamber_light_toggle_request() || ui.has_print_command_request() ||
+        hardware_buttons().has_pending()) {
       break;
     }
     if (touch_wake_poll_active && gpio_get_level(BSP_LCD_TOUCH_INT) == 0) {
@@ -266,6 +269,8 @@ void Application::run() {
     ESP_LOGW(kTag, "USB Wi-Fi setup unavailable; use the fallback setup access point");
   }
   ESP_ERROR_CHECK(pmu_manager_.initialize());
+  hardware_buttons().set_swapped(config_store_.load_buttons_swapped());
+  hardware_buttons().start(&pmu_manager_);
   if (dev_diagnostics_.initialize() != ESP_OK) {
     ESP_LOGW(kTag, "Dev diagnostics unavailable (temperature sensor init failed)");
   }
@@ -282,6 +287,13 @@ void Application::run() {
   filament_wake_enabled_ = config_store_.load_filament_wake_enabled();
   filament_anim_enabled_ = config_store_.load_filament_anim_enabled();
   audio_notifier_.set_enabled(config_store_.load_audio_enabled());
+#if defined(PRINTSPHERE_HW_VARIANT_AMOLED_1_75)
+  // The cased 1.75C's speaker sits inside the case: start it at full volume
+  // until a volume is chosen in Web Config.
+  if (!config_store_.has_audio_volume() && bsp_board_is_175c()) {
+    config_store_.save_audio_volume_percent(100);
+  }
+#endif
   audio_notifier_.set_volume_percent(config_store_.load_audio_volume_percent());
 
   // Mount the LittleFS partition that holds custom sound files.
@@ -592,8 +604,11 @@ void Application::run() {
     apply_print_command_override(&snapshot);
 
     if (ui_.consume_chamber_light_toggle_request()) {
-      const bool requested_on =
-          !snapshot.chamber_light_state_known || !snapshot.chamber_light_on;
+      // Without a reported state (cloud-only on the X2D) toggle from the last
+      // command instead of always asking for "on", which never turned it off.
+      const bool requested_on = snapshot.chamber_light_state_known
+                                    ? !snapshot.chamber_light_on
+                                    : !last_chamber_light_command_on_;
       bool command_sent = false;
       const ChamberLightCommandPlan light_plan =
           chamber_light_command_plan(source_mode_, hybrid_prefers_cloud,
@@ -619,6 +634,7 @@ void Application::run() {
       } else {
         chamber_light_override_active_ = true;
         chamber_light_override_on_ = requested_on;
+        last_chamber_light_command_on_ = requested_on;
         chamber_light_override_until_ms_ = now_ms + kChamberLightOverrideMs;
         snapshot = build_merged_snapshot(local_snapshot, cloud_snapshot);
         apply_chamber_light_override(&snapshot);
@@ -747,6 +763,10 @@ void Application::run() {
     if (filament_wake_enabled_ && is_filament && is_external_spool) {
       // External-spool filament change needs the user at the printer: wake once.
       ui_.request_wake_display();
+    }
+    for (HardwareButtonEvent button = hardware_buttons().consume();
+         button != HardwareButtonEvent::kNone; button = hardware_buttons().consume()) {
+      ui_.handle_hardware_button(button);
     }
     ui_.update_power_save(on_battery, keep_screen_awake, snapshot.print_active);
 

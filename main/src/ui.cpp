@@ -67,13 +67,13 @@ constexpr int kBrightnessBarY = -20;
 constexpr int kBrightnessLabelY = 130;
 // Device IP line, below the brightness percentage on the self-settings page.
 constexpr int kSettingsIpLabelY = 172;
-// Battery overlay (icon + %), shown on the main page. The icon stays at its
-// original spot; the percentage sits further right so it clears the enlarged
-// main-page progress-% label (kMainProgressY / kMainProgressScale), whose
-// "100%" glyphs extend to roughly x=+62 at this height.
+// Battery overlay (icon + %), shown on the main page. Both sit right of the
+// enlarged main-page progress-% label (kMainProgressY / kMainProgressScale),
+// whose "100%" glyphs extend to roughly x=+62 at this height.
 constexpr int kBatteryRowY = -140;
-constexpr int kBatteryIconX = -20;
-constexpr int kBatteryPctX = 100;
+// At x = -20 the icon covered the progress digits on the main page.
+constexpr int kBatteryIconX = 80;
+constexpr int kBatteryPctX = 122;
 // AMS as default screen: AMS pages only exist once the printer reports its
 // AMS units, so give the first snapshot this long to arrive after boot.
 constexpr uint64_t kDefaultScreenAmsWaitMs = 30000ULL;
@@ -166,7 +166,19 @@ class LvglLockGuard {
                (unsigned long)wait_ms, (unsigned long)timeout_ms, caller_,
                (unsigned long)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                (unsigned long)heap_caps_get_free_size(MALLOC_CAP_DMA));
+      if (lock_fail_count_ == 0) {
+        first_fail_ts_ = before;
+      }
       lock_fail_count_++;
+      // The drawing task has held the lock for this long only when it is
+      // blocked for good (a lost display/touch transfer); the screen and
+      // buttons are dead until a restart, so restart now. abort() rather than
+      // esp_restart() so a core dump (when enabled) shows where it hung.
+      if (esp_log_timestamp() - first_fail_ts_ > kStuckRestartMs) {
+        ESP_LOGE(kTag, "LVGL stuck for %lus (%lu lock failures), restarting",
+                 (unsigned long)(kStuckRestartMs / 1000), (unsigned long)lock_fail_count_);
+        abort();
+      }
       if (lock_fail_count_ >= 5 && (lock_fail_count_ % 10) == 0) {
         ESP_LOGE(kTag, "LVGL lock failed %lu times consecutively — worker task may be stuck",
                  (unsigned long)lock_fail_count_);
@@ -231,6 +243,8 @@ class LvglLockGuard {
   bool locked() const { return locked_; }
 
   static uint32_t lock_fail_count_;
+  static uint32_t first_fail_ts_;
+  static constexpr uint32_t kStuckRestartMs = 45000;
   static uint32_t total_acquires_;
 
  private:
@@ -264,6 +278,7 @@ class LvglLockGuard {
 };
 
 uint32_t LvglLockGuard::lock_fail_count_ = 0;
+uint32_t LvglLockGuard::first_fail_ts_ = 0;
 uint32_t LvglLockGuard::total_acquires_ = 0;
 thread_local LvglLockGuard* LvglLockGuard::active_ = nullptr;
 
@@ -1841,7 +1856,15 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
   char progress_buffer[8] = {};
   std::snprintf(progress_buffer, sizeof(progress_buffer), "%d%%", progress);
   set_label_text_if_changed(progress_label_, progress_buffer);
-  const std::string status_text = lifecycle_label(snapshot);
+  // The status words stay lower case inside (they are compared as such); on
+  // screen every word starts with a capital: "Printing", "Bed Level".
+  std::string status_text = lifecycle_label(snapshot);
+  for (size_t i = 0; i < status_text.size(); ++i) {
+    const bool word_start = i == 0 || status_text[i - 1] == ' ' || status_text[i - 1] == '-';
+    if (word_start && status_text[i] >= 'a' && status_text[i] <= 'z') {
+      status_text[i] = static_cast<char>(status_text[i] - 'a' + 'A');
+    }
+  }
   set_label_text_if_changed(status_label_, status_text);
 
   // detail_text() covers errors / HMS warnings / current job name — anything
@@ -1993,7 +2016,7 @@ void Ui::apply_snapshot_locked(const PrinterSnapshot& snapshot, bool force_ring_
   if (ams_count > 0 && render_ams) {
     last_rendered_ams_signature_ = ams_signature;
     compute_ams_tray_errors(snapshot);
-    const bool show_unit_labels = ams_count > 1;
+    const bool show_unit_labels = true;  // name the unit even when there is only one
     for (int u = 0; u < kMaxAmsUnits; ++u) {
       if (u < ams_count) {
         render_ams_unit(u, snapshot, show_unit_labels);
@@ -2101,12 +2124,13 @@ void Ui::build_ams_page(int unit_idx) {
   // Unit header label ("AMS 1..4") — created always, hidden by default.
   ams_unit_label_[unit_idx] = lv_label_create(page);
   char unit_label_buf[16];
-  std::snprintf(unit_label_buf, sizeof(unit_label_buf), "AMS %d", unit_idx + 1);
+  std::snprintf(unit_label_buf, sizeof(unit_label_buf), "AMS %c", static_cast<char>('A' + unit_idx));  // as Bambu names them
   set_label_text_if_changed(ams_unit_label_[unit_idx], unit_label_buf);
   lv_obj_set_style_text_font(ams_unit_label_[unit_idx], &dosis_32, 0);
   lv_obj_set_style_text_color(ams_unit_label_[unit_idx], lv_color_hex(0xFFFFFF), 0);
   lv_obj_set_style_text_align(ams_unit_label_[unit_idx], LV_TEXT_ALIGN_CENTER, 0);
-  lv_obj_align(ams_unit_label_[unit_idx], LV_ALIGN_TOP_MID, 0, 60);
+  // Between the old 60 (touched the battery %) and 110 (too low).
+  lv_obj_align(ams_unit_label_[unit_idx], LV_ALIGN_TOP_MID, 0, 76);
   lv_obj_add_flag(ams_unit_label_[unit_idx], LV_OBJ_FLAG_HIDDEN);
 
   // Gray shelf background (behind upper half of pills)
@@ -2756,7 +2780,7 @@ esp_err_t Ui::build_dashboard() {
   lv_obj_clear_flag(logo_image_, LV_OBJ_FLAG_SCROLLABLE);
 
   status_label_ = lv_label_create(page1_);
-  set_label_text_if_changed(status_label_, "waiting...");
+  set_label_text_if_changed(status_label_, "Waiting...");
   lv_obj_set_style_text_font(status_label_, dosis40, 0);
   lv_obj_set_style_text_color(status_label_, lv_color_hex(0xFFFFFF), 0);
   lv_obj_align(status_label_, LV_ALIGN_CENTER, 0, kMainStatusY);
@@ -3816,6 +3840,7 @@ void Ui::apply_brightness_fill_locked() {
 void Ui::note_activity(bool wake_display_now) {
   last_activity_tick_ms_.store(lv_tick_get());
   if (wake_display_now) {
+    manual_screen_off_.store(false);
     wake_display();
   }
 }
@@ -3835,6 +3860,49 @@ void Ui::wake_display() {
 
 void Ui::request_wake_display() {
   note_activity(true);
+}
+
+void Ui::handle_hardware_button(HardwareButtonEvent event) {
+  if (!initialized_ || event == HardwareButtonEvent::kNone) {
+    return;
+  }
+  if (event == HardwareButtonEvent::kLightToggle) {
+    // PrintSphere's chamber-light toggle (its on-screen trigger, the logo
+    // badge, is gone from this layout); the main loop sends the command.
+    note_activity(true);
+    chamber_light_toggle_requested_.store(true);
+    return;
+  }
+  if (event == HardwareButtonEvent::kScreenToggle) {
+    if (screen_power_mode_ == ScreenPowerMode::kAwake && !manual_screen_off_.load()) {
+      // update_power_save does the actual switch-off, with its TE-safe pause.
+      manual_screen_off_.store(true);
+    } else {
+      note_activity(true);
+    }
+    return;
+  }
+  if (screen_power_mode_ != ScreenPowerMode::kAwake || manual_screen_off_.load()) {
+    note_activity(true);
+    return;
+  }
+  note_activity(false);
+  LvglLockGuard lock(500, "hw_button");
+  if (!lock.locked()) {
+    return;
+  }
+  if (event == HardwareButtonEvent::kMainPage) {
+    set_active_page(kPageIdxMain);
+    return;
+  }
+  int page = active_page_;
+  for (int step = 0; step <= kPageIdxLast; ++step) {
+    page = page >= kPageIdxLast ? 0 : page + 1;
+    if (page_enabled(page)) {
+      break;
+    }
+  }
+  set_active_page(page);
 }
 
 void Ui::set_battery_display_policy(const BatteryDisplayPolicy& policy) {
@@ -3885,7 +3953,9 @@ void Ui::update_power_save(bool on_battery, bool keep_awake, bool print_active) 
       : battery_display_policy_.off_timeout_idle_s) * 1000U;
 
   ScreenPowerMode target_mode = ScreenPowerMode::kAwake;
-  if (!keep_awake && (on_battery || battery_display_policy_.usb_power_save_enabled)) {
+  if (manual_screen_off_.load()) {
+    target_mode = ScreenPowerMode::kOff;
+  } else if (!keep_awake && (on_battery || battery_display_policy_.usb_power_save_enabled)) {
     if (battery_display_policy_.screen_off_enabled && idle_ms >= off_timeout) {
       target_mode = ScreenPowerMode::kOff;
     } else if (battery_display_policy_.dim_enabled && idle_ms >= dim_timeout) {

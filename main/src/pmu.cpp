@@ -115,6 +115,28 @@ PowerSnapshot PmuManager::sample() const {
   return snapshot;
 }
 
+void PmuManager::enable_power_key_events() {
+  if (!initialized_) {
+    return;
+  }
+  s_pmu.clearIrqStatus();
+  s_pmu.enableIRQ(XPOWERS_AXP2101_PKEY_SHORT_IRQ | XPOWERS_AXP2101_PKEY_LONG_IRQ);
+}
+
+PowerKeyPress PmuManager::consume_power_key_press() {
+  if (!initialized_) {
+    return PowerKeyPress::kNone;
+  }
+  s_pmu.getIrqStatus();
+  const bool long_press = s_pmu.isPekeyLongPressIrq();
+  const bool short_press = s_pmu.isPekeyShortPressIrq();
+  if (!long_press && !short_press) {
+    return PowerKeyPress::kNone;
+  }
+  s_pmu.clearIrqStatus();
+  return long_press ? PowerKeyPress::kLong : PowerKeyPress::kShort;
+}
+
 }  // namespace printsphere
 
 #elif defined(PRINTSPHERE_HW_VARIANT_LCD_2_8C)
@@ -317,6 +339,10 @@ PowerSnapshot PmuManager::sample() const {
 
   return snapshot;
 }
+
+void PmuManager::enable_power_key_events() {}
+
+PowerKeyPress PmuManager::consume_power_key_press() { return PowerKeyPress::kNone; }
 
 }  // namespace printsphere
 

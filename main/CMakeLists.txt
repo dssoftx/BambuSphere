@@ -57,6 +57,7 @@ idf_component_register(
         "src/bambu_cloud_client_disabled.cpp"
         "src/config_store.cpp"
         "src/error_lookup.cpp"
+        "src/hardware_buttons.cpp"
         "include/font/dosis_20.c"
         "include/font/dosis_32.c"
         "include/font/dosis_40.c"

@@ -1319,6 +1319,8 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   const int audio_volume_cfg = portal->config_store_.load_audio_volume_percent();
   const bool clock_format_24h = portal->config_store_.load_clock_format_24h();
   const bool show_layer_lines_cfg = portal->config_store_.load_show_layer_lines_enabled();
+  const std::string btn_layout_cfg =
+      portal->config_store_.load_buttons_swapped() ? "boot_pages" : "pwr_pages";
   const DefaultScreen default_screen_cfg = portal->config_store_.load_default_screen();
   const PrinterProfile active_profile = portal->config_store_.load_active_printer_profile();
   const PrinterConnection printer = active_profile.to_connection();
@@ -1901,6 +1903,10 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
       html += " selected";
     }
     html += ">On</option></select></div>";
+    html += "<div class=\"field\"><label for=\"btn_layout\">Side Buttons</label><select id=\"btn_layout\">";
+    html += std::string("<option value=\"pwr_pages\"") + (btn_layout_cfg == "pwr_pages" ? " selected" : "") + ">PWR: pages, BOOT: screen / light</option>";
+    html += std::string("<option value=\"boot_pages\"") + (btn_layout_cfg == "boot_pages" ? " selected" : "") + ">BOOT: pages, PWR: screen / light</option>";
+    html += "</select></div>";
     html += "<div class=\"field\"><label for=\"default_screen\">Default Screen</label><select id=\"default_screen\">";
     {
       struct DefaultScreenOption {
@@ -2558,6 +2564,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += "const displayRotationApplyHint=document.getElementById('display-rotation-apply-hint');";
   html += "const clockFormatSelect=document.getElementById('clock_format');";
   html += "const showLayerLinesSelect=document.getElementById('show_layer_lines');";
+  html += "const btnLayoutSelect=document.getElementById('btn_layout');";
   html += "const defaultScreenSelect=document.getElementById('default_screen');";
   html += "const displayPrefsApplyButton=document.getElementById('display-prefs-apply-button');";
   html += "const displayPrefsApplyHint=document.getElementById('display-prefs-apply-hint');";
@@ -2653,6 +2660,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += clock_format_24h ? "24" : "12";
   html += "\",show_layer_lines:";
   html += show_layer_lines_cfg ? "true" : "false";
+  html += ",btn_layout:\"" + btn_layout_cfg + "\"";
   html += ",default_screen:\"";
   html += to_string(default_screen_cfg);
   html += "\"";
@@ -2868,6 +2876,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "const screenNow=defaultScreenSelect?(valueOf('default_screen')||'main'):(savedConfig.default_screen||'main');"
           "const changed=clockNow!==(savedConfig.clock_format||'24')"
               "||layerNow!==(savedConfig.show_layer_lines===true)"
+              "||(btnLayoutSelect&&valueOf('btn_layout')!==savedConfig.btn_layout)"
               "||screenNow!==(savedConfig.default_screen||'main');"
           "displayPrefsApplyButton.classList.toggle('hidden',!changed);"
           "displayPrefsApplyHint.classList.toggle('hidden',!changed);"
@@ -2988,15 +2997,17 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "catch(error){setStatus('Rotation change failed','The request to the ESP could not be completed.',8000);displayRotationApplyButton.disabled=false;updateDisplayRotationControls();}});}";
   html += "if(clockFormatSelect){clockFormatSelect.addEventListener('change',updateDisplayPrefsControls);}";
   html += "if(showLayerLinesSelect){showLayerLinesSelect.addEventListener('change',updateDisplayPrefsControls);}";
+  html += "[btnLayoutSelect].forEach(function(el){if(el){el.addEventListener('change',updateDisplayPrefsControls);}});";
   html += "if(defaultScreenSelect){defaultScreenSelect.addEventListener('change',updateDisplayPrefsControls);}";
   html += "if(displayPrefsApplyButton){displayPrefsApplyButton.addEventListener('click',async()=>{"
           "const clock_format=valueOf('clock_format')||'24';const show_layer_lines=valueOf('show_layer_lines')==='true';"
           "const default_screen=defaultScreenSelect?(valueOf('default_screen')||'main'):(savedConfig.default_screen||'main');"
-          "if(clock_format===(savedConfig.clock_format||'24')&&show_layer_lines===(savedConfig.show_layer_lines===true)&&default_screen===(savedConfig.default_screen||'main')){updateDisplayPrefsControls();return;}"
+          "const btn_layout=btnLayoutSelect?valueOf('btn_layout'):savedConfig.btn_layout;"
+          "if(clock_format===(savedConfig.clock_format||'24')&&show_layer_lines===(savedConfig.show_layer_lines===true)&&default_screen===(savedConfig.default_screen||'main')&&btn_layout===savedConfig.btn_layout){updateDisplayPrefsControls();return;}"
           "displayPrefsApplyButton.disabled=true;setStatus('Applying display preferences...','Saving the display preferences and restarting the ESP now.',15000);"
-          "try{const response=await fetch('/api/display-prefs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clock_format,show_layer_lines,default_screen})});"
+          "try{const response=await fetch('/api/display-prefs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clock_format,show_layer_lines,default_screen,btn_layout})});"
           "const body=await response.json().catch(()=>({}));"
-          "if(response.ok){savedConfig.clock_format=clock_format;savedConfig.show_layer_lines=show_layer_lines;savedConfig.default_screen=default_screen;updateDisplayPrefsControls();setStatus('Saved. Restarting ESP...','The connection will drop briefly during reboot.',30000);}"
+          "if(response.ok){savedConfig.clock_format=clock_format;savedConfig.show_layer_lines=show_layer_lines;savedConfig.default_screen=default_screen;savedConfig.btn_layout=btn_layout;updateDisplayPrefsControls();setStatus('Saved. Restarting ESP...','The connection will drop briefly during reboot.',30000);}"
           "else{setStatus(body.error||'Display preferences change failed',body.detail||'The new display preferences could not be saved.',8000);displayPrefsApplyButton.disabled=false;updateDisplayPrefsControls();}}"
           "catch(error){setStatus('Display preferences change failed','The request to the ESP could not be completed.',8000);displayPrefsApplyButton.disabled=false;updateDisplayPrefsControls();}});}";
   html += "if(portalLockSelect){portalLockSelect.addEventListener('change',updatePortalAccessControls);}";
@@ -4003,7 +4014,13 @@ esp_err_t SetupPortal::handle_display_prefs_post(httpd_req_t* request) {
   const DefaultScreen default_screen = default_screen_field.empty()
                                            ? portal->config_store_.load_default_screen()
                                            : parse_default_screen(default_screen_field);
+  const std::string btn_layout_field = trim_copy(read_string_field(root, "btn_layout"));
   cJSON_Delete(root);
+
+  if (!btn_layout_field.empty()) {
+    ESP_RETURN_ON_ERROR(portal->config_store_.save_buttons_swapped(btn_layout_field == "boot_pages"),
+                        kTag, "save button layout failed");
+  }
 
   ESP_LOGI(kTag, "Saving display prefs: clock_24h=%d show_layer_lines=%d default_screen=%s",
            use_24h, show_layer_lines, to_string(default_screen));

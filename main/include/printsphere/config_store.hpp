@@ -142,6 +142,7 @@ class ConfigStore {
   bool load_filament_wake_enabled() const;
   bool load_filament_anim_enabled() const;
   bool load_audio_enabled() const;
+  bool has_audio_volume() const;
   int load_audio_volume_percent() const;
   // Persisted display-brightness percentage (self-settings page, Change 4).
   // Defaults to 80 when never configured.
@@ -157,6 +158,9 @@ class ConfigStore {
   // Defaults to off (existing behavior, unchanged from before this setting
   // existed).
   bool load_show_layer_lines_enabled() const;
+  // Side buttons: false = PWR pages / BOOT screen+light, true = swapped.
+  bool load_buttons_swapped() const;
+  esp_err_t save_buttons_swapped(bool swapped) const;
   // Tab shown after boot. Defaults to the main dashboard (existing behavior).
   DefaultScreen load_default_screen() const;
 
