@@ -436,7 +436,8 @@ bool parse_arc_colors_from_json(const cJSON* root, ArcColorScheme* colors) {
          parse_arc_field("arc_filament", &colors->filament) &&
          parse_arc_field("arc_setup", &colors->setup) &&
          parse_arc_field("arc_offline", &colors->offline) &&
-         parse_arc_field("arc_unknown", &colors->unknown);
+         parse_arc_field("arc_unknown", &colors->unknown) &&
+         parse_arc_field("arc_paused", &colors->paused);
 }
 
 std::string cloud_verify_label(const BambuCloudSnapshot& snapshot) {
@@ -1319,6 +1320,16 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   const int audio_volume_cfg = portal->config_store_.load_audio_volume_percent();
   const bool clock_format_24h = portal->config_store_.load_clock_format_24h();
   const bool show_layer_lines_cfg = portal->config_store_.load_show_layer_lines_enabled();
+  const std::string ext_side_cfg = portal->config_store_.load_ext_spool_side();
+  const std::string ext_show_cfg =
+      portal->config_store_.load_ext_spool_show_loaded() ? "loaded" : "active";
+  const std::string btn_layout_cfg =
+      portal->config_store_.load_buttons_swapped() ? "boot_pages" : "pwr_pages";
+  const bool auto_page_cfg = portal->config_store_.load_auto_page_enabled();
+  const bool done_time_cfg = portal->config_store_.load_done_time_enabled();
+  const bool error_alert_cfg = portal->config_store_.load_error_alert_enabled();
+  const bool clock_date_cfg = portal->config_store_.load_clock_date_enabled();
+  const bool pause_info_cfg = portal->config_store_.load_pause_info_enabled();
   const DefaultScreen default_screen_cfg = portal->config_store_.load_default_screen();
   const PrinterProfile active_profile = portal->config_store_.load_active_printer_profile();
   const PrinterConnection printer = active_profile.to_connection();
@@ -1424,7 +1435,8 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
       arc_colors.filament != default_arc_colors.filament ||
       arc_colors.setup != default_arc_colors.setup ||
       arc_colors.offline != default_arc_colors.offline ||
-      arc_colors.unknown != default_arc_colors.unknown;
+      arc_colors.unknown != default_arc_colors.unknown ||
+      arc_colors.paused != default_arc_colors.paused;
   const std::string wifi_section_badge_value =
       wifi_connected ? "Connected" : (wifi_configured ? "Saved" : "Needs setup");
   const char* wifi_section_badge_class =
@@ -1901,6 +1913,39 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
       html += " selected";
     }
     html += ">On</option></select></div>";
+    html += "<div class=\"field\"><label for=\"clock_date\">Clock Date</label><select id=\"clock_date\">";
+    html += std::string("<option value=\"false\"") + (!clock_date_cfg ? " selected" : "") + ">Off: time only</option>";
+    html += std::string("<option value=\"true\"") + (clock_date_cfg ? " selected" : "") +
+            ">On: date under the time</option></select></div>";
+    html += "<div class=\"field\"><label for=\"pause_info\">Planned Pauses</label><select id=\"pause_info\">";
+    html += std::string("<option value=\"false\"") + (!pause_info_cfg ? " selected" : "") + ">Off</option>";
+    html += std::string("<option value=\"true\"") + (pause_info_cfg ? " selected" : "") +
+            ">On: next pause's layer, time and countdown on the print view</option></select></div>";
+    html += "<div class=\"field\"><label for=\"error_alert\">Error / Pause Alert</label><select id=\"error_alert\">";
+    html += std::string("<option value=\"false\"") + (!error_alert_cfg ? " selected" : "") + ">Off</option>";
+    html += std::string("<option value=\"true\"") + (error_alert_cfg ? " selected" : "") +
+            ">On: wake and open the print view on an error or pause</option></select></div>";
+    html += "<div class=\"field\"><label for=\"done_time\">Finish Time</label><select id=\"done_time\">";
+    html += std::string("<option value=\"false\"") + (!done_time_cfg ? " selected" : "") + ">Off: just Done</option>";
+    html += std::string("<option value=\"true\"") + (done_time_cfg ? " selected" : "") +
+            ">On: Done 21:45</option></select></div>";
+    html += "<div class=\"field\"><label for=\"auto_page\">Auto Page Switch</label><select id=\"auto_page\">";
+    html += std::string("<option value=\"false\"") + (!auto_page_cfg ? " selected" : "") + ">Off</option>";
+    html += std::string("<option value=\"true\"") + (auto_page_cfg ? " selected" : "") +
+            ">On: print view while printing, clock 1 min after</option></select></div>";
+    html += "<div class=\"field\"><label for=\"ext_side\">External Spool Side</label><select id=\"ext_side\">";
+    html += std::string("<option value=\"auto\"") + (ext_side_cfg == "auto" ? " selected" : "") + ">Auto (right on H2D / X2D)</option>";
+    html += std::string("<option value=\"left\"") + (ext_side_cfg == "left" ? " selected" : "") + ">Left</option>";
+    html += std::string("<option value=\"right\"") + (ext_side_cfg == "right" ? " selected" : "") + ">Right</option>";
+    html += "</select></div>";
+    html += "<div class=\"field\"><label for=\"ext_show\">External Spool Shown</label><select id=\"ext_show\">";
+    html += std::string("<option value=\"loaded\"") + (ext_show_cfg == "loaded" ? " selected" : "") + ">When loaded</option>";
+    html += std::string("<option value=\"active\"") + (ext_show_cfg == "active" ? " selected" : "") + ">Only while in use</option>";
+    html += "</select></div>";
+    html += "<div class=\"field\"><label for=\"btn_layout\">Side Buttons</label><select id=\"btn_layout\">";
+    html += std::string("<option value=\"pwr_pages\"") + (btn_layout_cfg == "pwr_pages" ? " selected" : "") + ">PWR: pages, BOOT: screen / light</option>";
+    html += std::string("<option value=\"boot_pages\"") + (btn_layout_cfg == "boot_pages" ? " selected" : "") + ">BOOT: pages, PWR: screen / light</option>";
+    html += "</select></div>";
     html += "<div class=\"field\"><label for=\"default_screen\">Default Screen</label><select id=\"default_screen\">";
     {
       struct DefaultScreenOption {
@@ -2464,6 +2509,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
     add_color_field("arc_filament", "Filament", arc_colors.filament);
     add_color_field("arc_setup", "Setup", arc_colors.setup);
     add_color_field("arc_offline", "Offline", arc_colors.offline);
+    add_color_field("arc_paused", "Paused", arc_colors.paused);
     add_color_field("arc_unknown", "Fallback", arc_colors.unknown);
     html += "</div>";
     html += "<div class=\"actions\"><button type=\"button\" class=\"secondary\" id=\"arc-reset-button\">Reset to Defaults</button>";
@@ -2558,6 +2604,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += "const displayRotationApplyHint=document.getElementById('display-rotation-apply-hint');";
   html += "const clockFormatSelect=document.getElementById('clock_format');";
   html += "const showLayerLinesSelect=document.getElementById('show_layer_lines');";
+  html += "const extSideSelect=document.getElementById('ext_side');const extShowSelect=document.getElementById('ext_show');const btnLayoutSelect=document.getElementById('btn_layout');const autoPageSelect=document.getElementById('auto_page');const doneTimeSelect=document.getElementById('done_time');const error_alertSelect=document.getElementById('error_alert');const clock_dateSelect=document.getElementById('clock_date');const pause_infoSelect=document.getElementById('pause_info');";
   html += "const defaultScreenSelect=document.getElementById('default_screen');";
   html += "const displayPrefsApplyButton=document.getElementById('display-prefs-apply-button');";
   html += "const displayPrefsApplyHint=document.getElementById('display-prefs-apply-hint');";
@@ -2596,7 +2643,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
         {"arc_level", defaults.level},         {"arc_cool", defaults.cool},
         {"arc_idle_active", defaults.idle_active}, {"arc_filament", defaults.filament},
         {"arc_setup", defaults.setup},         {"arc_offline", defaults.offline},
-        {"arc_unknown", defaults.unknown},
+        {"arc_unknown", defaults.unknown},     {"arc_paused", defaults.paused},
     };
     bool first = true;
     for (const auto& entry : default_entries) {
@@ -2609,7 +2656,7 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
     }
     html += "};";
   }
-  html += "const arcInputIds=['arc_printing','arc_done','arc_error','arc_idle','arc_preheat','arc_clean','arc_level','arc_cool','arc_idle_active','arc_filament','arc_setup','arc_offline','arc_unknown'];";
+  html += "const arcInputIds=['arc_printing','arc_done','arc_error','arc_idle','arc_preheat','arc_clean','arc_level','arc_cool','arc_idle_active','arc_filament','arc_setup','arc_offline','arc_unknown','arc_paused'];";
   html += "let statusLockUntil=0;";
   html += "let arcPreviewTimer=null;";
   html += "let healthTimer=null;";
@@ -2653,6 +2700,13 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
   html += clock_format_24h ? "24" : "12";
   html += "\",show_layer_lines:";
   html += show_layer_lines_cfg ? "true" : "false";
+  html += ",ext_side:\"" + ext_side_cfg + "\",ext_show:\"" + ext_show_cfg +
+          "\",btn_layout:\"" + btn_layout_cfg + "\"";
+  html += std::string(",done_time:") + (done_time_cfg ? "true" : "false");
+  html += std::string(",error_alert:") + (error_alert_cfg ? "true" : "false");
+  html += std::string(",clock_date:") + (clock_date_cfg ? "true" : "false");
+  html += std::string(",pause_info:") + (pause_info_cfg ? "true" : "false");
+  html += std::string(",auto_page:") + (auto_page_cfg ? "true" : "false");
   html += ",default_screen:\"";
   html += to_string(default_screen_cfg);
   html += "\"";
@@ -2868,6 +2922,14 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "const screenNow=defaultScreenSelect?(valueOf('default_screen')||'main'):(savedConfig.default_screen||'main');"
           "const changed=clockNow!==(savedConfig.clock_format||'24')"
               "||layerNow!==(savedConfig.show_layer_lines===true)"
+              "||(extSideSelect&&valueOf('ext_side')!==savedConfig.ext_side)"
+              "||(extShowSelect&&valueOf('ext_show')!==savedConfig.ext_show)"
+              "||(btnLayoutSelect&&valueOf('btn_layout')!==savedConfig.btn_layout)"
+              "||(clock_dateSelect&&(valueOf('clock_date')==='true')!==(savedConfig.clock_date===true))"
+              "||(pause_infoSelect&&(valueOf('pause_info')==='true')!==(savedConfig.pause_info===true))"
+              "||(error_alertSelect&&(valueOf('error_alert')==='true')!==(savedConfig.error_alert===true))"
+              "||(doneTimeSelect&&(valueOf('done_time')==='true')!==(savedConfig.done_time===true))"
+              "||(autoPageSelect&&(valueOf('auto_page')==='true')!==(savedConfig.auto_page===true))"
               "||screenNow!==(savedConfig.default_screen||'main');"
           "displayPrefsApplyButton.classList.toggle('hidden',!changed);"
           "displayPrefsApplyHint.classList.toggle('hidden',!changed);"
@@ -2988,15 +3050,18 @@ esp_err_t SetupPortal::handle_root(httpd_req_t* request) {
           "catch(error){setStatus('Rotation change failed','The request to the ESP could not be completed.',8000);displayRotationApplyButton.disabled=false;updateDisplayRotationControls();}});}";
   html += "if(clockFormatSelect){clockFormatSelect.addEventListener('change',updateDisplayPrefsControls);}";
   html += "if(showLayerLinesSelect){showLayerLinesSelect.addEventListener('change',updateDisplayPrefsControls);}";
+  html += "[extSideSelect,extShowSelect,btnLayoutSelect,clock_dateSelect,pause_infoSelect,error_alertSelect,doneTimeSelect,autoPageSelect].forEach(function(el){if(el){el.addEventListener('change',updateDisplayPrefsControls);}});";
   html += "if(defaultScreenSelect){defaultScreenSelect.addEventListener('change',updateDisplayPrefsControls);}";
   html += "if(displayPrefsApplyButton){displayPrefsApplyButton.addEventListener('click',async()=>{"
           "const clock_format=valueOf('clock_format')||'24';const show_layer_lines=valueOf('show_layer_lines')==='true';"
           "const default_screen=defaultScreenSelect?(valueOf('default_screen')||'main'):(savedConfig.default_screen||'main');"
-          "if(clock_format===(savedConfig.clock_format||'24')&&show_layer_lines===(savedConfig.show_layer_lines===true)&&default_screen===(savedConfig.default_screen||'main')){updateDisplayPrefsControls();return;}"
+          "const ext_side=extSideSelect?valueOf('ext_side'):savedConfig.ext_side;const ext_show=extShowSelect?valueOf('ext_show'):savedConfig.ext_show;const btn_layout=btnLayoutSelect?valueOf('btn_layout'):savedConfig.btn_layout;"
+          "const clock_date=clock_dateSelect?valueOf('clock_date')==='true':savedConfig.clock_date===true;const pause_info=pause_infoSelect?valueOf('pause_info')==='true':savedConfig.pause_info===true;const error_alert=error_alertSelect?valueOf('error_alert')==='true':savedConfig.error_alert===true;const done_time=doneTimeSelect?valueOf('done_time')==='true':savedConfig.done_time===true;const auto_page=autoPageSelect?valueOf('auto_page')==='true':savedConfig.auto_page===true;"
+          "if(clock_format===(savedConfig.clock_format||'24')&&show_layer_lines===(savedConfig.show_layer_lines===true)&&default_screen===(savedConfig.default_screen||'main')&&ext_side===savedConfig.ext_side&&ext_show===savedConfig.ext_show&&btn_layout===savedConfig.btn_layout&&clock_date===(savedConfig.clock_date===true)&&pause_info===(savedConfig.pause_info===true)&&error_alert===(savedConfig.error_alert===true)&&done_time===(savedConfig.done_time===true)&&auto_page===(savedConfig.auto_page===true)){updateDisplayPrefsControls();return;}"
           "displayPrefsApplyButton.disabled=true;setStatus('Applying display preferences...','Saving the display preferences and restarting the ESP now.',15000);"
-          "try{const response=await fetch('/api/display-prefs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clock_format,show_layer_lines,default_screen})});"
+          "try{const response=await fetch('/api/display-prefs',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({clock_format,show_layer_lines,default_screen,ext_side,ext_show,btn_layout,clock_date,pause_info,error_alert,done_time,auto_page})});"
           "const body=await response.json().catch(()=>({}));"
-          "if(response.ok){savedConfig.clock_format=clock_format;savedConfig.show_layer_lines=show_layer_lines;savedConfig.default_screen=default_screen;updateDisplayPrefsControls();setStatus('Saved. Restarting ESP...','The connection will drop briefly during reboot.',30000);}"
+          "if(response.ok){savedConfig.clock_format=clock_format;savedConfig.show_layer_lines=show_layer_lines;savedConfig.default_screen=default_screen;savedConfig.ext_side=ext_side;savedConfig.ext_show=ext_show;savedConfig.btn_layout=btn_layout;savedConfig.clock_date=clock_date;savedConfig.pause_info=pause_info;savedConfig.error_alert=error_alert;savedConfig.done_time=done_time;savedConfig.auto_page=auto_page;updateDisplayPrefsControls();setStatus('Saved. Restarting ESP...','The connection will drop briefly during reboot.',30000);}"
           "else{setStatus(body.error||'Display preferences change failed',body.detail||'The new display preferences could not be saved.',8000);displayPrefsApplyButton.disabled=false;updateDisplayPrefsControls();}}"
           "catch(error){setStatus('Display preferences change failed','The request to the ESP could not be completed.',8000);displayPrefsApplyButton.disabled=false;updateDisplayPrefsControls();}});}";
   html += "if(portalLockSelect){portalLockSelect.addEventListener('change',updatePortalAccessControls);}";
@@ -3674,6 +3739,7 @@ esp_err_t SetupPortal::handle_config_get(httpd_req_t* request) {
   body += ",\"arc_setup\":\"" + color_to_html_hex(arc_colors.setup) + "\"";
   body += ",\"arc_offline\":\"" + color_to_html_hex(arc_colors.offline) + "\"";
   body += ",\"arc_unknown\":\"" + color_to_html_hex(arc_colors.unknown) + "\"";
+  body += ",\"arc_paused\":\"" + color_to_html_hex(arc_colors.paused) + "\"";
   body += ",\"bat_dim_enabled\":";
   body += bat_policy_get.dim_enabled ? "true" : "false";
   body += ",\"bat_dim_brightness\":";
@@ -4003,7 +4069,45 @@ esp_err_t SetupPortal::handle_display_prefs_post(httpd_req_t* request) {
   const DefaultScreen default_screen = default_screen_field.empty()
                                            ? portal->config_store_.load_default_screen()
                                            : parse_default_screen(default_screen_field);
+  const std::string ext_side_field = trim_copy(read_string_field(root, "ext_side"));
+  const std::string ext_show_field = trim_copy(read_string_field(root, "ext_show"));
+  const std::string btn_layout_field = trim_copy(read_string_field(root, "btn_layout"));
+  const bool auto_page =
+      read_bool_field(root, "auto_page", portal->config_store_.load_auto_page_enabled());
+  const bool done_time =
+      read_bool_field(root, "done_time", portal->config_store_.load_done_time_enabled());
+  const bool error_alert =
+      read_bool_field(root, "error_alert", portal->config_store_.load_error_alert_enabled());
+  const bool clock_date =
+      read_bool_field(root, "clock_date", portal->config_store_.load_clock_date_enabled());
+  const bool pause_info =
+      read_bool_field(root, "pause_info", portal->config_store_.load_pause_info_enabled());
   cJSON_Delete(root);
+
+  ESP_RETURN_ON_ERROR(portal->config_store_.save_clock_date_enabled(clock_date), kTag,
+                      "save clock_date failed");
+  ESP_RETURN_ON_ERROR(portal->config_store_.save_pause_info_enabled(pause_info), kTag,
+                      "save pause_info failed");
+  ESP_RETURN_ON_ERROR(portal->config_store_.save_error_alert_enabled(error_alert), kTag,
+                      "save error_alert failed");
+  ESP_RETURN_ON_ERROR(portal->config_store_.save_done_time_enabled(done_time), kTag,
+                      "save done time failed");
+  ESP_RETURN_ON_ERROR(portal->config_store_.save_auto_page_enabled(auto_page), kTag,
+                      "save auto page failed");
+
+  if (!ext_side_field.empty()) {
+    ESP_RETURN_ON_ERROR(portal->config_store_.save_ext_spool_side(ext_side_field), kTag,
+                        "save ext spool side failed");
+  }
+  if (!ext_show_field.empty()) {
+    ESP_RETURN_ON_ERROR(
+        portal->config_store_.save_ext_spool_show_loaded(ext_show_field != "active"), kTag,
+        "save ext spool shown failed");
+  }
+  if (!btn_layout_field.empty()) {
+    ESP_RETURN_ON_ERROR(portal->config_store_.save_buttons_swapped(btn_layout_field == "boot_pages"),
+                        kTag, "save button layout failed");
+  }
 
   ESP_LOGI(kTag, "Saving display prefs: clock_24h=%d show_layer_lines=%d default_screen=%s",
            use_24h, show_layer_lines, to_string(default_screen));

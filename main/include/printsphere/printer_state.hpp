@@ -9,6 +9,11 @@
 
 namespace printsphere {
 
+// print_error 0300-8013: "Task paused due to the pause command added to the
+// file" (a pause planned in the slicer). Read as a pause, not an error.
+constexpr int kPrintErrorPlannedPause = 0x03008013;
+
+
 enum class PrinterConnectionState : uint8_t {
   kBooting,
   kWaitingForCredentials,
@@ -141,6 +146,10 @@ struct PrinterSnapshot {
   // metadata; 0 when unknown — e.g. local-only mode or older firmware).
   float estimated_filament_weight_g = 0.0f;
   float estimated_filament_length_mm = 0.0f;
+  // When the job finished (UTC seconds, from the cloud task list); 0 unknown.
+  int64_t job_end_epoch = 0;
+  // Layers where the slicer planned a pause (from the cloud job files).
+  std::vector<uint16_t> pause_layers;
   int print_error_code = 0;
   std::vector<uint64_t> hms_codes;
   uint16_t hms_alert_count = 0;

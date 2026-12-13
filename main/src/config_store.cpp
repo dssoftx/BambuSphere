@@ -330,6 +330,10 @@ DefaultScreen ConfigStore::load_default_screen() const {
   return parse_default_screen(load_string("boot_screen"));
 }
 
+bool ConfigStore::has_audio_volume() const {
+  return !load_string("audio_vol").empty();
+}
+
 int ConfigStore::load_audio_volume_percent() const {
   const std::string s = load_string("audio_vol");
   if (s.empty()) {
@@ -367,6 +371,7 @@ ArcColorScheme ConfigStore::load_arc_color_scheme() const {
   colors.setup = parse_color_or_default(load_string("arc_setup"), colors.setup);
   colors.offline = parse_color_or_default(load_string("arc_offline"), colors.offline);
   colors.unknown = parse_color_or_default(load_string("arc_unknown"), colors.unknown);
+  colors.paused = parse_color_or_default(load_string("arc_paused"), colors.paused);
   return colors;
 }
 
@@ -462,6 +467,71 @@ esp_err_t ConfigStore::save_show_layer_lines_enabled(bool enabled) const {
   return save_string("layer_lines", enabled ? "1" : "0");
 }
 
+std::string ConfigStore::load_ext_spool_side() const {
+  const std::string side = load_string("ext_side");
+  return (side == "left" || side == "right") ? side : "auto";
+}
+
+esp_err_t ConfigStore::save_ext_spool_side(const std::string& side) const {
+  return save_string("ext_side", (side == "left" || side == "right") ? side : "auto");
+}
+
+bool ConfigStore::load_ext_spool_show_loaded() const {
+  return parse_bool_or_default(load_string("ext_show"), true);
+}
+
+esp_err_t ConfigStore::save_ext_spool_show_loaded(bool show_loaded) const {
+  return save_string("ext_show", show_loaded ? "1" : "0");
+}
+
+bool ConfigStore::load_clock_date_enabled() const {
+  return parse_bool_or_default(load_string("clock_date"), true);
+}
+
+esp_err_t ConfigStore::save_clock_date_enabled(bool enabled) const {
+  return save_string("clock_date", enabled ? "1" : "0");
+}
+
+bool ConfigStore::load_pause_info_enabled() const {
+  return parse_bool_or_default(load_string("pause_info"), true);
+}
+
+esp_err_t ConfigStore::save_pause_info_enabled(bool enabled) const {
+  return save_string("pause_info", enabled ? "1" : "0");
+}
+
+bool ConfigStore::load_error_alert_enabled() const {
+  return parse_bool_or_default(load_string("err_alert"), false);
+}
+
+esp_err_t ConfigStore::save_error_alert_enabled(bool enabled) const {
+  return save_string("err_alert", enabled ? "1" : "0");
+}
+
+bool ConfigStore::load_done_time_enabled() const {
+  return parse_bool_or_default(load_string("done_time"), false);
+}
+
+esp_err_t ConfigStore::save_done_time_enabled(bool enabled) const {
+  return save_string("done_time", enabled ? "1" : "0");
+}
+
+bool ConfigStore::load_auto_page_enabled() const {
+  return parse_bool_or_default(load_string("auto_page"), false);
+}
+
+esp_err_t ConfigStore::save_auto_page_enabled(bool enabled) const {
+  return save_string("auto_page", enabled ? "1" : "0");
+}
+
+bool ConfigStore::load_buttons_swapped() const {
+  return parse_bool_or_default(load_string("btn_swap"), false);
+}
+
+esp_err_t ConfigStore::save_buttons_swapped(bool swapped) const {
+  return save_string("btn_swap", swapped ? "1" : "0");
+}
+
 esp_err_t ConfigStore::save_default_screen(DefaultScreen screen) const {
   return save_string("boot_screen", to_string(screen));
 }
@@ -511,6 +581,8 @@ esp_err_t ConfigStore::save_arc_color_scheme(const ArcColorScheme& colors) const
                       "save setup color failed");
   ESP_RETURN_ON_ERROR(save_string("arc_offline", color_to_html_hex(colors.offline)), kTag,
                       "save offline color failed");
+  ESP_RETURN_ON_ERROR(save_string("arc_paused", color_to_html_hex(colors.paused)), kTag,
+                      "save paused color failed");
   return save_string("arc_unknown", color_to_html_hex(colors.unknown));
 }
 

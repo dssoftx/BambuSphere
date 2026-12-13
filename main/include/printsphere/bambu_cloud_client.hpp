@@ -76,6 +76,8 @@ struct BambuCloudSnapshot {
   // Slicer estimates from the most recent task descriptor; 0 when unknown.
   float estimated_filament_weight_g = 0.0f;
   float estimated_filament_length_mm = 0.0f;
+  int64_t job_end_epoch = 0;
+  std::vector<uint16_t> pause_layers;  // planned pauses (slicer), layer numbers
   int print_error_code = 0;
   int hw_switch_state = -1;
   int tray_now = -1;
@@ -142,6 +144,9 @@ class BambuCloudClient {
     bool has_error = false;
     std::array<char, 96> detail{};
     std::array<char, 96> job_name{};
+    // task_id of the job the printer reports as running (MQTT print.task_id);
+    // used to pick the matching entry from the cloud task list.
+    std::array<char, 24> task_id{};
     std::array<char, 24> resolved_serial{};
     std::array<char, 16> raw_status{};
     std::array<char, 32> raw_stage{};
@@ -167,6 +172,8 @@ class BambuCloudClient {
     // Slicer estimates from the most recent task descriptor; 0 when unknown.
     float estimated_filament_weight_g = 0.0f;
     float estimated_filament_length_mm = 0.0f;
+    int64_t job_end_epoch = 0;  // cloud task endTime (UTC seconds); 0 while running/unknown
+    std::vector<uint16_t> pause_layers{};  // planned pauses (slicer), layer numbers
   };
 
   void set_config_store(const ConfigStore* config_store) { config_store_ = config_store; }
@@ -355,6 +362,9 @@ class BambuCloudClient {
   std::atomic<bool> fetch_paused_{false};
   std::atomic<bool> live_mqtt_enabled_{true};
   std::atomic<bool> preview_fetch_enabled_{false};
+  // task_id of the last cloud task-list entry matched to the live job; only
+  // touched from the cloud task.
+  std::string last_matched_task_id_;
   std::atomic<bool> reload_requested_{false};
   std::atomic<bool> reconfigure_requested_{false};
   std::atomic<bool> mqtt_stop_requested_{false};
@@ -393,6 +403,10 @@ class BambuCloudClient {
   std::string tfa_key_{};
   std::string pending_verification_code_{};
   std::string cached_preview_url_{};
+  // Planned pauses of the selected task, fetched once per task id.
+  std::string pause_task_id_{};
+  std::vector<uint16_t> pause_layers_{};
+  std::vector<uint16_t> fetch_pause_layers(const cJSON* task_item);
   std::shared_ptr<std::vector<uint8_t>> cached_preview_blob_{};
   // HTTP failure tracking / pacing (see perform_json_request()). Only
   // touched from the cloud task.

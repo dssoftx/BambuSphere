@@ -577,6 +577,7 @@ void clear_live_telemetry(BambuCloudClient::CloudLiveRuntimeState& live) {
   live.chamber_light_pending = false;
   live.chamber_light_pending_since_ms = 0;
   copy_text(&live.job_name, "");
+  copy_text(&live.task_id, "");
   copy_text(&live.raw_status, "");
   copy_text(&live.raw_stage, "");
   copy_text(&live.stage, "");
@@ -727,6 +728,23 @@ std::string trim_job_name_cloud(const std::string& name) {
     }
   }
   return trimmed;
+}
+
+// An id that the cloud sends as a number in one payload and a string in another.
+std::string json_id_text(const cJSON* object, const char* key) {
+  if (object == nullptr) {
+    return {};
+  }
+  const cJSON* item = cJSON_GetObjectItemCaseSensitive(object, key);
+  if (cJSON_IsString(item) && item->valuestring != nullptr) {
+    return item->valuestring;
+  }
+  if (cJSON_IsNumber(item)) {
+    char buffer[24] = {};
+    std::snprintf(buffer, sizeof(buffer), "%.0f", item->valuedouble);
+    return buffer;
+  }
+  return {};
 }
 
 std::string json_string_local(const cJSON* object, const char* key,
@@ -1207,10 +1225,13 @@ std::string build_ledctrl_payload(const char* node, bool on) {
     return {};
   }
 
-  char payload[192];
+  // The full message Bambu Studio sends: newer firmware (X2D) answers
+  // "json wrong format" when the timing fields are missing.
+  char payload[256];
   std::snprintf(payload, sizeof(payload),
                 "{\"system\":{\"sequence_id\":\"%u\",\"command\":\"ledctrl\","
-                "\"led_node\":\"%s\",\"led_mode\":\"%s\"}}",
+                "\"led_node\":\"%s\",\"led_mode\":\"%s\",\"led_on_time\":500,"
+                "\"led_off_time\":500,\"loop_times\":0,\"interval_time\":0}}",
                 static_cast<unsigned int>(esp_random()), node, on ? "on" : "off");
   return payload;
 }
@@ -1352,7 +1373,9 @@ bool read_progress_percent_candidate_cloud(const cJSON* item, const char* const*
       if (candidate < 0.0f) {
         continue;
       }
-      *value = candidate <= 1.0f ? candidate * 100.0f : candidate;
+      // Bambu reports these as whole percent (mc_percent = 1 at 1 %); only a value
+      // strictly below 1 can be a 0..1 fraction. "<= 1" turned 1 % into 100 %.
+      *value = candidate < 1.0f ? candidate * 100.0f : candidate;
       return true;
     }
   }
@@ -1638,21 +1661,40 @@ int extract_extruder_snow_tray_now(const cJSON* source) {
   const cJSON* info_array = cJSON_GetObjectItemCaseSensitive(extruder, "info");
   if (!cJSON_IsArray(info_array)) return -1;
 
+  // Dual-nozzle printers (H2D, X2D) report one entry per extruder; the slot
+  // feeding the job is the active extruder's, not always id 0's. extruder.state:
+  // bits 0-3 = extruder count, bits 4-7 = active extruder.
+  if (cJSON_GetObjectItemCaseSensitive(extruder, "state") == nullptr &&
+      cJSON_GetArraySize(info_array) > 1) {
+    return -1;  // Partial update: no way to tell which extruder is active.
+  }
+  const int extruder_state = json_int_local(extruder, "state", 0);
+  const int active_extruder =
+      (extruder_state & 0xF) > 1 ? ((extruder_state >> 4) & 0xF) : 0;
+
   const cJSON* item = nullptr;
   cJSON_ArrayForEach(item, info_array) {
     const int id = json_int_local(item, "id", -1);
-    if (id != 0) continue;
+    if (id != active_extruder) continue;
     const cJSON* snow_item = cJSON_GetObjectItemCaseSensitive(item, "snow");
     if (snow_item == nullptr || !cJSON_IsNumber(snow_item)) return -1;
 
     const int snow = snow_item->valueint;
     const int ams_id = (snow >> 8) & 0xFF;
     const int slot_id = snow & 0xFF;
-    ESP_LOGD(kTag, "[DIAG] cloud extruder snow: raw=%d ams_id=%d slot_id=%d", snow, ams_id, slot_id);
+    static int last_logged_snow = -2;
+    if (snow != last_logged_snow) {
+      last_logged_snow = snow;
+      ESP_LOGD(kTag, "%s extruder %d snow: raw=0x%04X ams_id=%d slot_id=%d", "cloud",
+               active_extruder, snow, ams_id, slot_id);
+    }
 
-    if (ams_id == 255) return 254;
-    if (ams_id >= 128) return ams_id;
-    return ams_id * 4 + slot_id;
+    // Slot 255 means nothing is loaded on that extruder (0xFFFF, and 0xFEFF on
+    // the X2D after a print): keep ams.tray_now rather than read it as a tray.
+    if (slot_id == 255) return -1;
+    if (ams_id >= 254) return 254;        // External spool (255 main, 254 deputy).
+    if (ams_id >= 128) return ams_id;     // AMS HT (single-tray).
+    return ams_id * 4 + slot_id;          // Standard AMS.
   }
   return -1;
 }
@@ -1781,7 +1823,8 @@ int extract_cloud_print_error_code(const cJSON* item, int fallback) {
                                                                                    json_int_local(source, "errorCode",
                                                                                                   fallback))))));
     if (value != fallback) {
-      return value;
+      // A pause planned in the slicer (0300-8013) is not a failure.
+      return value == kPrintErrorPlannedPause ? 0 : value;
     }
   }
 
@@ -2253,6 +2296,8 @@ void BambuCloudClient::publish_combined_snapshot() {
   current.preview_title = rest.preview_title;
   current.estimated_filament_weight_g = rest.estimated_filament_weight_g;
   current.estimated_filament_length_mm = rest.estimated_filament_length_mm;
+  current.job_end_epoch = rest.job_end_epoch;
+  current.pause_layers = rest.pause_layers;
   if (current.preview_title.empty() && has_text(live.job_name)) {
     current.preview_title = text_string(live.job_name);
   }
@@ -3050,6 +3095,10 @@ void BambuCloudClient::handle_report_payload(const char* payload, size_t length)
     if (!subtask_name.empty()) {
       copy_text(&runtime.job_name, subtask_name);
     }
+    const std::string live_task_id = json_id_text(print, "task_id");
+    if (!live_task_id.empty() && live_task_id != "0") {
+      copy_text(&runtime.task_id, live_task_id);
+    }
 
     const bool active_lifecycle =
         lifecycle == PrintLifecycleState::kPreparing || lifecycle == PrintLifecycleState::kPrinting;
@@ -3515,6 +3564,12 @@ void BambuCloudClient::task_loop() {
   TickType_t last_binding_fetch_tick = 0;
   uint32_t cloud_initial_sync_failures = 0;
   TickType_t cloud_mqtt_restart_not_before_tick = 0;
+  std::string task_meta_task_id;
+  uint32_t task_meta_attempts = 0;
+  TickType_t task_meta_retry_tick = 0;
+  std::string task_end_task_id;
+  uint32_t task_end_attempts = 0;
+  TickType_t task_end_retry_tick = 0;
   while (true) {
     if (live_runtime_dirty_.exchange(false)) {
       publish_combined_snapshot();
@@ -3829,6 +3884,57 @@ void BambuCloudClient::task_loop() {
     }
     last_preview_fetch_enabled = preview_fetch_enabled;
     last_preview_active_print = active_print;
+
+    // Once a job is done, fetch its entry again for the end time (the first
+    // fetch happened while it was still running).
+    {
+      const CloudLiveRuntimeState live_now = live_runtime_copy();
+      const std::string live_task_id = text_string(live_now.task_id);
+      if (live_task_id != task_end_task_id) {
+        task_end_task_id = live_task_id;
+        task_end_attempts = 0;
+        task_end_retry_tick = 0;
+      }
+      const bool task_end_due =
+          !live_task_id.empty() && live_now.lifecycle == PrintLifecycleState::kFinished &&
+          rest_runtime_copy().job_end_epoch == 0 && task_end_attempts < 5 &&
+          network_ready_.load() && !access_token_.empty() &&
+          (task_end_retry_tick == 0 || now_tick >= task_end_retry_tick);
+      if (task_end_due) {
+        ++task_end_attempts;
+        fetch_latest_preview(preview_fetch_enabled);
+        task_end_retry_tick = now_tick + kCloudPreviewRetryBackoff;
+      }
+    }
+
+    // One task-list fetch per new job, so its name and filament weight show
+    // up without opening the preview page (which is otherwise the only thing
+    // that fetches in Hybrid mode). Retries while the cloud has not listed the
+    // job yet, then gives up for that job.
+    {
+      const std::string live_task_id = text_string(live_runtime_copy().task_id);
+      if (live_task_id != task_meta_task_id) {
+        task_meta_task_id = live_task_id;
+        task_meta_attempts = 0;
+        task_meta_retry_tick = 0;
+      }
+      constexpr uint32_t kTaskMetaMaxAttempts = 20;  // ~10 minutes at the retry backoff
+      const bool task_meta_due =
+          !live_task_id.empty() && live_task_id != last_matched_task_id_ &&
+          task_meta_attempts < kTaskMetaMaxAttempts && network_ready_.load() &&
+          !access_token_.empty() && !waiting_for_live_payload &&
+          (task_meta_retry_tick == 0 || now_tick >= task_meta_retry_tick);
+      if (task_meta_due) {
+        ++task_meta_attempts;
+        fetch_latest_preview(preview_fetch_enabled);
+        if (live_task_id == last_matched_task_id_) {
+          ESP_LOGI(kTag, "Job details for task %s fetched (attempt %u)", live_task_id.c_str(),
+                   static_cast<unsigned>(task_meta_attempts));
+        } else {
+          task_meta_retry_tick = now_tick + kCloudPreviewRetryBackoff;
+        }
+      }
+    }
 
     if (!bindings_ok && !preview_ok) {
       ulTaskNotifyTake(pdTRUE, status_poll_interval);
@@ -4376,6 +4482,35 @@ bool BambuCloudClient::fetch_bindings() {
   return true;
 }
 
+// Cloud task "endTime": ISO-8601 UTC ("2026-12-13T19:45:12Z") or epoch
+// seconds/milliseconds. 0 when absent (job still running) or unparseable.
+static int64_t extract_end_epoch(const cJSON* item) {
+  for (const char* key : {"endTime", "end_time"}) {
+    const cJSON* v = cJSON_GetObjectItemCaseSensitive(item, key);
+    if (cJSON_IsNumber(v) && v->valuedouble > 0) {
+      const double n = v->valuedouble;
+      return static_cast<int64_t>(n > 1e11 ? n / 1000.0 : n);
+    }
+    if (!cJSON_IsString(v) || v->valuestring == nullptr) {
+      continue;
+    }
+    int y = 0, mo = 0, d = 0, h = 0, mi = 0, s = 0;
+    if (std::sscanf(v->valuestring, "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &s) < 5 ||
+        y < 2020 || mo < 1 || mo > 12 || d < 1 || d > 31) {
+      continue;
+    }
+    // Days from civil (UTC), so no dependence on the device's time zone.
+    const int yy = y - (mo <= 2 ? 1 : 0);
+    const int era = yy / 400;
+    const int yoe = yy - era * 400;
+    const int doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const int doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = static_cast<int64_t>(era) * 146097 + doe - 719468;
+    return days * 86400 + h * 3600 + mi * 60 + s;
+  }
+  return 0;
+}
+
 bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
   int status_code = 0;
   std::string response_body;
@@ -4416,6 +4551,8 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
   std::string selected_title;
   const std::string expected_serial = !resolved_serial_.empty() ? resolved_serial_ : requested_serial_;
   const cJSON* selected_item = nullptr;
+  const std::string live_task_id = text_string(live_runtime_copy().task_id);
+  const cJSON* task_id_match = nullptr;
   int best_priority = -1;
   int64_t best_timestamp = -1;
 
@@ -4475,6 +4612,10 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
 
       const int candidate_score =
           candidate_priority + has_metrics_bonus + has_cover_bonus + has_title_bonus;
+      if (!live_task_id.empty() && task_id_match == nullptr &&
+          json_id_text(item, "id") == live_task_id) {
+        task_id_match = item;
+      }
       if (selected_item == nullptr || candidate_score > best_priority ||
           (candidate_score == best_priority && candidate_timestamp > best_timestamp)) {
         selected_item = item;
@@ -4485,6 +4626,22 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
 
     if (selected_item == nullptr && count > 0) {
       selected_item = cJSON_GetArrayItem(hits, 0);
+    }
+  }
+
+  // The printer says which job is running. When it does, only that job's
+  // entry may supply the title, cover and filament estimate: the scored pick
+  // above can land on an older job (an earlier print's name and weight shown
+  // over a new one). No matching entry yet (a job only just started) means
+  // no task metadata rather than the wrong one.
+  if (!live_task_id.empty()) {
+    if (task_id_match != selected_item) {
+      ESP_LOGI(kTag, "Cloud task list: live task %s %s", live_task_id.c_str(),
+               task_id_match != nullptr ? "matched by id" : "not listed yet, ignoring older tasks");
+    }
+    selected_item = task_id_match;
+    if (task_id_match != nullptr) {
+      last_matched_task_id_ = live_task_id;
     }
   }
 
@@ -4539,6 +4696,18 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
   current.preview_title = selected_title;
   current.estimated_filament_weight_g = selected_filament_g;
   current.estimated_filament_length_mm = selected_filament_mm;
+  current.job_end_epoch = selected_item != nullptr ? extract_end_epoch(selected_item) : 0;
+  {
+    const std::string id = selected_item != nullptr ? json_id_text(selected_item, "id") : "";
+    if (id != pause_task_id_) {
+      pause_task_id_ = id;
+      pause_layers_ = id.empty() ? std::vector<uint16_t>{} : fetch_pause_layers(selected_item);
+    }
+    current.pause_layers = pause_layers_;
+  }
+  if (current.job_end_epoch > 0) {
+    ESP_LOGI(kTag, "Cloud task end time: %lld", static_cast<long long>(current.job_end_epoch));
+  }
   // One-shot diagnostic: log the filament estimate we extracted from the
   // cloud task descriptor, plus the top-level item keys when nothing was
   // found. Helps confirm whether `weight` / `length` actually appear in the
@@ -4573,6 +4742,75 @@ bool BambuCloudClient::fetch_latest_preview(bool allow_preview_download) {
 
   cJSON_Delete(root);
   return true;
+}
+
+// Planned pauses: the job's custom_gcode_per_layer.xml lists them as
+// <layer top_z="6.6" type="1" .../> (type 1 = pause in Bambu Studio); the
+// layer height comes from plate_N.json. Both are small files the task entry
+// links to (extention.modelInfo.configs[]).
+std::vector<uint16_t> BambuCloudClient::fetch_pause_layers(const cJSON* task_item) {
+  std::vector<uint16_t> layers;
+  const cJSON* ext = child_object(task_item, "extention");
+  const cJSON* info = ext != nullptr ? child_object(ext, "modelInfo") : nullptr;
+  const cJSON* configs = info != nullptr ? cJSON_GetObjectItemCaseSensitive(info, "configs") : nullptr;
+  std::string gcode_url;
+  std::string plate_url;
+  const cJSON* cfg = nullptr;
+  cJSON_ArrayForEach(cfg, configs) {
+    const cJSON* name = cJSON_GetObjectItemCaseSensitive(cfg, "name");
+    const cJSON* url = cJSON_GetObjectItemCaseSensitive(cfg, "url");
+    if (!cJSON_IsString(name) || !cJSON_IsString(url)) continue;
+    const std::string n = name->valuestring;
+    if (n == "custom_gcode_per_layer.xml") {
+      gcode_url = url->valuestring;
+    } else if (n.rfind("plate_", 0) == 0 && n.size() > 5 && n.compare(n.size() - 5, 5, ".json") == 0) {
+      plate_url = url->valuestring;
+    }
+  }
+  if (gcode_url.empty()) return layers;
+  auto xml_blob = download_preview_image(gcode_url);
+  if (xml_blob == nullptr) {
+    ESP_LOGW(kTag, "Planned pauses: download failed");
+    return layers;
+  }
+  const std::string xml(xml_blob->begin(), xml_blob->end());
+  std::vector<float> pause_z;
+  for (size_t pos = xml.find("<layer "); pos != std::string::npos; pos = xml.find("<layer ", pos + 1)) {
+    const size_t end = xml.find('>', pos);
+    if (end == std::string::npos) break;
+    const std::string tag = xml.substr(pos, end - pos);
+    if (tag.find("type=\"1\"") == std::string::npos) continue;
+    const size_t z = tag.find("top_z=\"");
+    if (z == std::string::npos) continue;
+    pause_z.push_back(std::strtof(tag.c_str() + z + 7, nullptr));
+  }
+  if (pause_z.empty()) return layers;
+
+  float layer_height = 0.2f;
+  if (!plate_url.empty()) {
+    auto plate_blob = download_preview_image(plate_url);
+    if (plate_blob != nullptr) {
+      const std::string text(plate_blob->begin(), plate_blob->end());
+      cJSON* plate = cJSON_Parse(text.c_str());
+      const cJSON* objects = plate != nullptr ? cJSON_GetObjectItemCaseSensitive(plate, "bbox_objects") : nullptr;
+      const cJSON* first = cJSON_IsArray(objects) ? cJSON_GetArrayItem(objects, 0) : nullptr;
+      const cJSON* lh = first != nullptr ? cJSON_GetObjectItemCaseSensitive(first, "layer_height") : nullptr;
+      if (cJSON_IsNumber(lh) && lh->valuedouble > 0.01) {
+        layer_height = static_cast<float>(lh->valuedouble);
+      }
+      cJSON_Delete(plate);
+    }
+  }
+  for (const float z : pause_z) {
+    const long layer = std::lround(z / layer_height);
+    if (layer > 0 && layer < 65535) {
+      layers.push_back(static_cast<uint16_t>(layer));
+      ESP_LOGI(kTag, "Planned pause at z=%.2f mm -> layer %ld (layer height %.2f)",
+               static_cast<double>(z), layer, static_cast<double>(layer_height));
+    }
+  }
+  std::sort(layers.begin(), layers.end());
+  return layers;
 }
 
 std::shared_ptr<std::vector<uint8_t>> BambuCloudClient::download_preview_image(const std::string& url) {
@@ -5395,7 +5633,7 @@ float BambuCloudClient::extract_progress(const cJSON* item) {
       if (value < 0.0f) {
         continue;
       }
-      if (value <= 1.0f) {
+      if (value < 1.0f) {  // a 0..1 fraction; 1 itself is 1 %, not 100 %
         return value * 100.0f;
       }
       return value;
@@ -5408,7 +5646,7 @@ float BambuCloudClient::extract_progress(const cJSON* item) {
                                       "task_progress", "taskProgress",
                                       "print_progress", "printProgress"},
                                      &value)) {
-    return value <= 1.0f ? value * 100.0f : value;
+    return value < 1.0f ? value * 100.0f : value;
   }
 
   return 0.0f;

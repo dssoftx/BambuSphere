@@ -676,10 +676,13 @@ std::string build_ledctrl_payload(const char* node, bool on) {
     return {};
   }
 
-  char payload[192];
+  // The full message Bambu Studio sends: newer firmware (X2D) answers
+  // "json wrong format" when the timing fields are missing.
+  char payload[256];
   std::snprintf(payload, sizeof(payload),
                 "{\"system\":{\"sequence_id\":\"%u\",\"command\":\"ledctrl\","
-                "\"led_node\":\"%s\",\"led_mode\":\"%s\"}}",
+                "\"led_node\":\"%s\",\"led_mode\":\"%s\",\"led_on_time\":500,"
+                "\"led_off_time\":500,\"loop_times\":0,\"interval_time\":0}}",
                 static_cast<unsigned int>(esp_random()), node, on ? "on" : "off");
   return payload;
 }
@@ -970,19 +973,38 @@ int extract_extruder_snow_tray_now(const cJSON* print) {
   const cJSON* info_array = cJSON_GetObjectItemCaseSensitive(extruder, "info");
   if (!cJSON_IsArray(info_array)) return -1;
 
+  // Dual-nozzle printers (H2D, X2D) report one entry per extruder; the slot
+  // feeding the job is the active extruder's, not always id 0's. extruder.state:
+  // bits 0-3 = extruder count, bits 4-7 = active extruder.
+  if (cJSON_GetObjectItemCaseSensitive(extruder, "state") == nullptr &&
+      cJSON_GetArraySize(info_array) > 1) {
+    return -1;  // Partial update: no way to tell which extruder is active.
+  }
+  const int extruder_state = json_int_local(extruder, "state", 0);
+  const int active_extruder =
+      (extruder_state & 0xF) > 1 ? ((extruder_state >> 4) & 0xF) : 0;
+
   const cJSON* item = nullptr;
   cJSON_ArrayForEach(item, info_array) {
     const int id = json_int_local(item, "id", -1);
-    if (id != 0) continue;  // Primary extruder only.
+    if (id != active_extruder) continue;
     const cJSON* snow_item = cJSON_GetObjectItemCaseSensitive(item, "snow");
     if (snow_item == nullptr || !cJSON_IsNumber(snow_item)) return -1;
 
     const int snow = snow_item->valueint;
     const int ams_id = (snow >> 8) & 0xFF;
     const int slot_id = snow & 0xFF;
-    ESP_LOGD(kTag, "[DIAG] extruder snow: raw=%d ams_id=%d slot_id=%d", snow, ams_id, slot_id);
+    static int last_logged_snow = -2;
+    if (snow != last_logged_snow) {
+      last_logged_snow = snow;
+      ESP_LOGD(kTag, "%s extruder %d snow: raw=0x%04X ams_id=%d slot_id=%d", "local",
+               active_extruder, snow, ams_id, slot_id);
+    }
 
-    if (ams_id == 255) return 254;        // External spool.
+    // Slot 255 means nothing is loaded on that extruder (0xFFFF, and 0xFEFF on
+    // the X2D after a print): keep ams.tray_now rather than read it as a tray.
+    if (slot_id == 255) return -1;
+    if (ams_id >= 254) return 254;        // External spool (255 main, 254 deputy).
     if (ams_id >= 128) return ams_id;     // AMS HT (single-tray).
     return ams_id * 4 + slot_id;          // Standard AMS.
   }
@@ -1006,7 +1028,8 @@ bool read_progress_percent_candidate_local(const cJSON* print, const char* const
     if (candidate < 0.0f) {
       continue;
     }
-    *value = candidate <= 1.0f ? (candidate * 100.0f) : candidate;
+    // Whole percent from the printer (1 at 1 %); only a value below 1 is a fraction.
+    *value = candidate < 1.0f ? (candidate * 100.0f) : candidate;
     return true;
   }
   return false;
@@ -1796,9 +1819,14 @@ void PrinterClient::handle_report_payload(const char* payload, size_t length) {
     const int effective_stage_id = (ams_change_active && stage_id_generic) ? 4 : stage_id;
     const cJSON* print_error_item = cJSON_GetObjectItemCaseSensitive(print, "print_error");
     const bool has_print_error_update = print_error_item != nullptr;
-    const int print_error_code =
+    int print_error_code =
         has_print_error_update ? json_int(print, "print_error", runtime.print_error_code)
                                : runtime.print_error_code;
+    // 0300-8013 "paused due to the pause command added to the file": a pause
+    // planned in the slicer, not a failure. Leave it to the PAUSE state.
+    if (print_error_code == kPrintErrorPlannedPause) {
+      print_error_code = 0;
+    }
     const cJSON* hms = cJSON_GetObjectItemCaseSensitive(print, "hms");
     const bool has_hms_update = hms != nullptr;
     const int hms_count =
