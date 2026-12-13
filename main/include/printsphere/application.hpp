@@ -49,6 +49,7 @@ class Application {
   bool filament_anim_enabled_ = true;
   bool chamber_light_override_active_ = false;
   bool chamber_light_override_on_ = false;
+  bool last_chamber_light_command_on_ = false;
   uint64_t chamber_light_override_until_ms_ = 0;
   // Optimistic UI override for the most recently issued pause/resume/stop
   // command. Active until the printer reports the corresponding lifecycle

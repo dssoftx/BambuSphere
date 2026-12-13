@@ -9,6 +9,11 @@
 
 namespace printsphere {
 
+// print_error 0300-8013: "Task paused due to the pause command added to the
+// file" (a pause planned in the slicer). Read as a pause, not an error.
+constexpr int kPrintErrorPlannedPause = 0x03008013;
+
+
 enum class PrinterConnectionState : uint8_t {
   kBooting,
   kWaitingForCredentials,
